@@ -1,0 +1,34 @@
+{
+  "profile": "",
+  "lark_cli": "lark-cli",
+  "restock": {
+    "base_token": "GfcZbKSgaaY0oMsaWVmcxVIXnvg",
+    "table_id": "tblTLgFjxN5cUn4h",
+    "view_id": "vewZqV4Jgw",
+    "url": "https://obd4onboarding.feishu.cn/base/GfcZbKSgaaY0oMsaWVmcxVIXnvg?table=tblTLgFjxN5cUn4h&view=vewZqV4Jgw"
+  },
+  "stock": {
+    "base_token": "SkEfbhhp6a5loXsl2tHcmKRJn4g",
+    "table_id": "tbl4DiRumMVORRJX",
+    "table_name": "货品清单"
+  },
+  "templates": {
+    "寄售": "onbaordingland_寄售进货单模板.xlsx",
+    "采购": "onbaordingland_采购进货单模板.xlsx"
+  },
+  "filename_prefix": "onbaordingland",
+  "mode_labels": {
+    "寄售": "寄售",
+    "采购": "采购"
+  },
+  "default_outdir": "~/Documents/进货单",
+  "image_cache_dirs": [],
+  "image_overrides": {},
+  "stock_cache_ttl_hours": 12,
+  "state_dir": "~/.dsh/skills-state/obd-delivery-note",
+  "extra_image_dirs": [],
+  "download_images": true,
+  "template_dirs": [
+    "assets/templates"
+  ]
+}

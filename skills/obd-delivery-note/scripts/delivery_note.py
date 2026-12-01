@@ -1,0 +1,1473 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""onbaordingland 补货单 / 送货单生成器。
+
+输入一份补货信息（飞书 Base 链接、xlsx/csv、json/ndjson、或「品名 数量」文本），
+按「品牌 × 合作模式（寄售/采购）」拆成一张张进货单 xlsx（套 onbaordingland 模板），
+并导出预览 PNG。价格、分成、商品图全部从飞书「货品清单」里查。
+
+用法见 SKILL.md；脚本无第三方服务依赖，只调 lark-cli 读飞书。
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import datetime
+import difflib
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from copy import copy
+
+from openpyxl import load_workbook
+from openpyxl.drawing.image import Image as XLImage
+from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
+from openpyxl.drawing.xdr import XDRPositiveSize2D
+from openpyxl.utils import range_boundaries
+from openpyxl.utils.units import pixels_to_EMU
+
+from PIL import Image, ImageOps
+
+from deposit import deposit_for_order
+
+SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(SKILL_DIR, "config.json")
+LOCAL_CONFIG_PATH = os.path.expanduser("~/.config/obd-delivery-note/config.json")
+
+TEMPLATE_ROWS = 5          # 模板数据行 5~9
+IMG_PX = 96                # 表里图片显示尺寸
+IMG_SRC_PX = 360           # 嵌入图片文件尺寸
+MODES = ("寄售", "采购")
+
+NAME_KEYS = ("产品名", "品名", "商品名", "名称", "产品", "货品")
+SHIPPED_KEYS = ("实际发货数量", "实发数量", "实发量", "发货数量", "发货量", "实发", "shipped_qty", "actual_qty",
+                "实收数量", "实收量", "实到数量", "实到量", "到货数量")
+QUANTITY_KEYS = ("数量", "补货数量", "订购数量", "下单数量", "采购数量", "qty")
+UNSHIPPED = {"未发货", "未发", "尚未发货", "不发货", "没有发货", "缺货"}
+SUMMARY_LABELS = {"小计", "合计", "总计", "其他费用", "其他一次性费用", "订单金额", "数量", "总数量"}
+
+
+# ---------------------------------------------------------------- 基础设施
+def die(msg, code=1):
+    print(f"错误：{msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"提醒：{msg}", file=sys.stderr)
+
+
+def load_config(path=CONFIG_PATH):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def cfg_path(value, base=SKILL_DIR):
+    if not value:
+        return value
+    value = os.path.expanduser(value)
+    if os.path.isabs(value):
+        return value
+    return os.path.normpath(os.path.join(base, value))
+
+
+_STATE_FALLBACK_DIR = None
+
+
+def resolve_template(cfg, mode):
+    """模板优先用 template_dirs 里第一个包含所需模板的目录。"""
+    filename = (cfg.get("templates") or {}).get(mode)
+    if not filename:
+        die(f"config.templates 没配 {mode} 模板")
+    looked = []
+    for d in cfg.get("template_dirs") or ["assets/templates"]:
+        path = cfg_path(os.path.join(d, filename))
+        looked.append(path)
+        if os.path.exists(path):
+            return path
+    die(f"找不到 {mode} 模板：先找过 {'；'.join(looked)}")
+
+
+def state_dir(cfg, override=None):
+    """状态目录：放货品清单缓存和预处理过的商品图。不可写时退到临时目录。"""
+    global _STATE_FALLBACK_DIR
+    d = cfg_path(override or cfg.get("state_dir") or "~/.dsh/skills-state/obd-delivery-note")
+    try:
+        os.makedirs(d, exist_ok=True)
+        os.makedirs(os.path.join(d, "images"), exist_ok=True)
+        return d
+    except OSError:
+        if not _STATE_FALLBACK_DIR:
+            _STATE_FALLBACK_DIR = os.path.join(tempfile.gettempdir(), "obd-delivery-note-state")
+            warn(f"状态目录 {d} 不可写，改用 {_STATE_FALLBACK_DIR}（缓存不持久）")
+        os.makedirs(os.path.join(_STATE_FALLBACK_DIR, "images"), exist_ok=True)
+        return _STATE_FALLBACK_DIR
+
+
+def today_str():
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.datetime.now(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        now = datetime.datetime.now()
+    return now.strftime("%Y%m%d")
+
+
+def first(value):
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else None
+    return value
+
+
+def num(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def norm_name(text):
+    """名称归一化：去空格、统一括号和分隔符，用于匹配。"""
+    s = (text or "").strip()
+    s = s.replace("｜", "|")
+    s = s.replace("（", "(").replace("）", ")").replace("，", ",")
+    s = re.sub(r"\s+", "", s)
+    return s.lower()
+
+
+def strip_brand(name, brand):
+    """从「品牌 · 品名」里去掉品牌前缀。"""
+    name = (name or "").strip()
+    if not brand:
+        return name
+    for sep in (" · ", "·", " - ", "-", " ", "｜", "|"):
+        prefix = brand + sep
+        if name.startswith(prefix):
+            return name[len(prefix):].strip()
+    return name
+
+
+# ---------------------------------------------------------------- lark-cli
+def run_lark(cfg, args, timeout=180):
+    exe = cfg.get("lark_cli") or "lark-cli"
+    cmd = [exe]
+    profile = cfg.get("profile")
+    if profile:
+        cmd += ["--profile", profile]
+    cmd += args
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        die(f"找不到 {exe}，先装 lark-cli 并授权（见 lark-shared skill）")
+    out, err = proc.stdout.strip(), proc.stderr.strip()
+    payload = None
+    for blob in (out, err):
+        if not blob:
+            continue
+        try:
+            payload = json.loads(blob)
+            break
+        except ValueError:
+            continue
+    if proc.returncode != 0 or (isinstance(payload, dict) and payload.get("ok") is False):
+        error = (payload or {}).get("error") if isinstance(payload, dict) else None
+        if error:
+            msg = f"{error.get('type', '')}/{error.get('subtype', '')} {error.get('message', '')}".strip()
+            hint = error.get("hint")
+            if hint:
+                msg += f"\n  hint: {hint}"
+        else:
+            msg = (err or out or f"exit {proc.returncode}")[-800:]
+        raise RuntimeError(f"lark-cli 失败：{msg}")
+    return payload if payload is not None else {"raw": out}
+
+
+def _lark_tmpdir():
+    """lark-cli 的 --output 只允许 cwd / /tmp / ~/files，挑一个可写的。"""
+    for d in ("/tmp", os.getcwd()):
+        if os.path.isdir(d) and os.access(d, os.W_OK):
+            return d
+    return tempfile.gettempdir()
+
+
+def pull_base_records(cfg, base_token, table_id, view_id=None, out_path=None):
+    """用 lark-cli 拉整表记录到 ndjson（先写文件再解析，数据不经过模型上下文）。"""
+    fd, tmp = tempfile.mkstemp(suffix=".ndjson", dir=_lark_tmpdir())
+    os.close(fd)
+    args = ["base", "+record-list", "--base-token", base_token, "--table-id", table_id,
+            "--limit", "2000", "--format", "ndjson", "--output", tmp, "--as", "user", "--overwrite"]
+    if view_id:
+        args += ["--view-id", view_id]
+    try:
+        run_lark(cfg, args)
+        rows = read_ndjson(tmp)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if out_path:
+        write_ndjson(out_path, rows)
+    return rows
+
+
+def read_ndjson(path):
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return rows
+
+
+def write_ndjson(path, rows):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------- 补货信息读入
+def load_items(cfg, source):
+    """支持：飞书 Base 链接 / ndjson / json / xlsx / csv / 文本（- 为 stdin）。"""
+    if source == "-":
+        return parse_text_lines(sys.stdin.read())
+    if re.match(r"^https?://", source):
+        return load_items_from_url(cfg, source)
+    ext = os.path.splitext(source)[1].lower()
+    if ext in (".ndjson", ".jsonl"):
+        return rows_to_items(read_ndjson(source))
+    if ext == ".json":
+        with open(source, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            items = rows_to_items(data.get("items") or data.get("records") or data.get("rows") or [])
+            deposits = data.get("deposits", {})
+            if not isinstance(deposits, dict):
+                die("JSON 的 deposits 须按品牌填写，例如 {\"品牌名\": {\"rate\": \"30%\", \"base\": 400}}", 2)
+            for brand, terms in deposits.items():
+                if not str(brand).strip():
+                    die("deposits 中的押金约定缺少品牌名", 2)
+                apply_deposit(items, brand, parse_deposit_object(terms, brand), source)
+            return items
+        return rows_to_items(data)
+    if ext in (".xlsx", ".xlsm"):
+        return load_items_from_xlsx(source)
+    if ext == ".csv":
+        return load_items_from_csv(source)
+    if ext in (".txt", ".md", ".text"):
+        with open(source, encoding="utf-8") as fh:
+            return parse_text_lines(fh.read())
+    die(f"不认识的输入：{source}（支持 Base 链接 / .ndjson / .json / .xlsx / .csv / .txt）")
+
+
+def load_items_from_url(cfg, url):
+    base = re.search(r"/base/([A-Za-z0-9]+)", url)
+    table = re.search(r"[?&]table=([A-Za-z0-9]+)", url)
+    view = re.search(r"[?&]view=([A-Za-z0-9]+)", url)
+    if not base:
+        die(f"链接里找不到 base_token：{url}")
+    base_token = base.group(1)
+    table_id = table.group(1) if table else None
+    if not table_id:
+        conf = cfg.get("restock", {})
+        if base_token == conf.get("base_token"):
+            table_id = conf.get("table_id")
+        else:
+            tables = run_lark(cfg, ["base", "+table-list", "--base-token", base_token, "--as", "user"])
+            names = (tables or {}).get("data", {}).get("tables", [])
+            pick = next((t for t in names if "补货" in t.get("name", "")), None) or (names[0] if names else None)
+            if not pick:
+                die("链接里没有 table，且该 Base 里没有可用的表")
+            table_id = pick["id"]
+            warn(f"链接没带 table，使用「{pick.get('name')}」{table_id}")
+    view_id = view.group(1) if view else None
+    print(f"读飞书：base={base_token} table={table_id}" + (f" view={view_id}" if view_id else ""), file=sys.stderr)
+    rows = pull_base_records(cfg, base_token, table_id, view_id)
+    return rows_to_items(rows)
+
+
+DEPOSIT_COLUMNS = {
+    "押金": "deposit", "本单押金": "deposit", "寄售押金": "deposit", "履约押金": "deposit", "保证金": "deposit",
+    "押金金额": "amount", "保证金金额": "amount", "deposit_amount": "amount",
+    "押金比例": "rate", "押金率": "rate", "保证金比例": "rate", "deposit_rate": "rate",
+    "押金基数": "base", "押金计提基数": "base", "保证金基数": "base", "deposit_base": "base",
+    "押金范围": "scope_note", "押金适用范围": "scope_note", "押金协议号": "scope_note",
+    "deposit_scope": "scope_note", "deposit_scope_note": "scope_note",
+    "deposit_terms": "terms",
+}
+WAIVED_DEPOSIT = re.compile(
+    r"(?:(?:押金|保证金)(?:此前|之前|上次|上批)?已(?:经)?(?:缴纳|交过|交|付清|付|支付|收取|收)"
+    r"[，,；;。\s]*(?:本次|本单|本批)?(?:补货)?(?:不再收|不另收|无需再付|无需另付)(?:押金|保证金)?"
+    r"|(?:免(?:收|付)?|无|没有|不涉及|不收|无需(?:另行)?(?:收取|支付)?|不另收|不再收)(?:押金|保证金)(?:操作|流程)?|免押)"
+)
+
+
+def deposit_key(label):
+    raw = str(label or "").strip()
+    key = DEPOSIT_COLUMNS.get(column_key(raw))
+    if key in ("amount", "deposit", "rate") and re.search(r"[（(]\s*[%％]\s*[）)]$", raw):
+        return "percent_points"
+    return key
+
+
+def waived_deposit(text):
+    return WAIVED_DEPOSIT.search(text) and not re.search(r"不免|非免|能否|是否|待核|待确认|不确定|视情况|如果|若|[?？]", text)
+
+
+def deposit_error(where, message):
+    die(f"{where}：{message}。请用押金金额（元），或分别填写押金比例和押金基数；混合单请注明所属品牌", 2)
+
+
+def merge_deposit(terms, extra, where):
+    for k, v in extra.items():
+        if k in terms and terms[k] != v:
+            deposit_error(where, f"同一来源出现冲突的押金约定 {k}（{terms[k]} / {v}）")
+        terms[k] = v
+
+
+def deposit_value(kind, raw, where):
+    from decimal import Decimal
+
+    if raw is None or raw == "":
+        return {}
+    if kind == "terms":
+        return parse_deposit_object(raw, where)
+    value = str(raw).strip().replace("％", "%")
+    if not value:
+        return {}
+    if kind == "scope_note":
+        return {kind: value}
+    if kind == "base" and value in ("实发零售货值", "实发结算货值"):
+        return {kind: value}
+    if kind in ("deposit", "amount") and (waived_deposit(value) or value in ("本次不另收", "不另收")):
+        if re.search(r"\d", value) or re.search("押金|保证金", WAIVED_DEPOSIT.sub("", value)):
+            deposit_error(where, f"免押约定中还包含其他金额或条款“{value}”")
+        return {"amount": 0}
+    percent = value.endswith("%")
+    if percent and kind == "base":
+        deposit_error(where, f"押金基数不能是比例“{value}”")
+    rate = percent or kind in ("rate", "percent_points")
+    numeric = value[:-1].strip() if percent else value
+    if not rate:
+        numeric = re.sub(r"^(?:人民币|[¥￥])\s*|\s*元$", "", numeric)
+    if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|\.\d+", numeric):
+        deposit_error(where, f"无法读取押金约定“{value}”")
+    number = Decimal(numeric.replace(",", ""))
+    if rate:
+        number = number / 100 if percent or kind == "percent_points" else number
+        if number > 1:
+            deposit_error(where, f"押金比例“{value}”超出范围；百分数请带 %")
+        return {"rate": f"{(number * 100).normalize():f}%"}
+    return {"amount" if kind == "deposit" else kind: number}
+
+
+def parse_deposit_object(raw, where):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            deposit_error(where, "deposit_terms 不是有效的 JSON 对象")
+    if not isinstance(raw, dict) or not raw or set(raw) - {"amount", "rate", "base", "scope_note"}:
+        deposit_error(where, "押金对象仅接受 amount、rate、base、scope_note")
+    terms = {}
+    for key, value in raw.items():
+        merge_deposit(terms, deposit_value(key, value, where), where)
+    return terms
+
+
+def deposit_note(note, where):
+    """仅解释整句明确的约定；不从含运费、分成等多个数字的备注中猜金额。"""
+    text = str(note or "").strip().strip("。；;").strip()
+    if waived_deposit(text):
+        remaining = WAIVED_DEPOSIT.sub("", text)
+        if re.search("押金|保证金", remaining):
+            deposit_error(where, f"免押备注同时提及其他收费约定“{text}”")
+        return {"amount": 0}
+    if not re.search("押金|保证金|免押", text):
+        return {}
+    basis = r"(实发零售货值|实发结算货值)"
+    percentage = r"(\d+(?:\.\d+)?\s*[%％])"
+    clause = re.fullmatch(r"(?:寄售押金|押金|保证金)[：:\s]*(?:按|为)?" + basis + r"的?" + percentage, text)
+    if not clause:
+        clause = re.fullmatch(r"按" + basis + r"的?" + percentage + r"(?:收取|计收|计提)(?:寄售)?(?:押金|保证金)", text)
+    if clause:
+        return {"base": clause[1], **deposit_value("rate", clause[2], where)}
+    match = re.fullmatch(r"(?:本单|本次)?(?:寄售押金|押金|保证金)\s*[：:=]?\s*(.+)", text)
+    if match:
+        return deposit_value("deposit", match[1], where)
+    deposit_error(where, f"备注包含待确认的押金约定“{text}”")
+
+
+def apply_deposit(items, brand, terms, where):
+    matches = [item for item in items if item.get("brand") == brand and item.get("mode") != "采购"]
+    if not matches or not terms:
+        deposit_error(where, f"品牌“{brand}”的押金缺少约定内容或对应的寄售商品")
+    for item in matches:
+        merge_deposit(item.setdefault("deposit_terms", {}), terms, where)
+
+
+def rows_to_items(rows):
+    items = []
+    for row in rows:
+        values = {column_key(key): value for key, value in row.items()}
+        name = next((values[k] for k in (*NAME_KEYS, "商品名称", "货品|系列", "name") if values.get(k)), None)
+        if not name or column_key(name) in SUMMARY_LABELS:
+            continue
+        actual_key = next((k for k in SHIPPED_KEYS if k in values), None)
+        qty_key = actual_key or next((k for k in QUANTITY_KEYS if k in values), None)
+        qty_raw = values.get(qty_key)
+        qty = parse_shipped_qty(qty_raw)
+        note = first(values.get("备注") or values.get("note")) or ""
+        status = first(values.get("发货状态"))
+        if str(status or "").strip() in UNSHIPPED or str(note).strip() in UNSHIPPED:
+            qty = None if actual_key and qty else 0
+            actual_key = actual_key or "状态"
+        brand = first(values.get("品牌") or values.get("供货商") or values.get("brand"))
+        mode = first(values.get("合作模式") or values.get("合作方式") or values.get("mode"))
+        terms = {}
+        if mode != "采购":
+            for label, val in row.items():
+                key = deposit_key(label)
+                if key:
+                    merge_deposit(terms, deposit_value(key, val, str(name)), str(name))
+                elif re.search(r"押金|保证金", str(label)) and val not in (None, ""):
+                    deposit_error(str(name), f"未识别押金列“{label}”")
+            from_note = deposit_note(note, str(name))
+            merge_deposit(terms, from_note, str(name))
+            # 已完整解析的比例条款会另写为整单金额，避免在商品备注再出现一次待计提的比例。
+            note = "" if "rate" in from_note else WAIVED_DEPOSIT.sub("无需押金", str(note))
+        items.append({
+            "name": str(name).strip(),
+            "qty": qty,
+            "qty_confirmed": actual_key is not None,
+            "qty_note": str(note).strip(),
+            "brand": brand,
+            "mode": mode if mode in MODES else None,
+            "shipment_id": values.get("发货单号") or values.get("shipment_id"),
+            "raw": row,
+            **({"deposit_terms": terms} if terms else {}),
+        })
+    return items
+
+
+def column_key(value):
+    return re.sub(r"[（(][^）)]*[）)]$", "", str(value or "").strip()).strip().lower()
+
+
+def parse_shipped_qty(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    if text in UNSHIPPED:
+        return 0
+    match = re.fullmatch(r"(\d+(?:,\d{3})*(?:\.0+)?)\s*(?:件|个|只|支|本|套|盒|pcs)?", text, re.I)
+    if not match:
+        return None
+    return int(match.group(1).replace(",", "").split(".")[0])
+
+
+def find_header(rows):
+    for i, values in enumerate(rows):
+        keys = tuple(column_key(value) for value in values)
+        if any(k in (*NAME_KEYS, "商品名称", "name") for k in keys) and any(
+            k in (*SHIPPED_KEYS, *QUANTITY_KEYS) for k in keys
+        ):
+            return i, keys
+    return None
+
+
+def summary_deposit(row, where):
+    terms = {}
+    cells = [v for v in row if v is not None and str(v).strip()]
+    i = 0
+    while i < len(cells):
+        label = cells[i]
+        key = deposit_key(label)
+        if key and i + 1 < len(cells) and not deposit_key(cells[i + 1]):
+            merge_deposit(terms, deposit_value(key, cells[i + 1], where), where)
+            if i == 0 and len(cells) == 3 and key in ("deposit", "amount", "rate") and isinstance(cells[2], str) and not deposit_key(cells[2]):
+                merge_deposit(terms, {"scope_note": cells[2].strip()}, where)
+                break
+            i += 2
+            continue
+        if not key and isinstance(label, str) and re.search("押金|保证金|免押|不另收", label):
+            merge_deposit(terms, deposit_note(label, where), where)
+        i += 1
+    return terms
+
+
+def parse_item_table(rows, header, where, sheet_source=None):
+    header_row, keys = header
+    original = rows[header_row]
+    # 保留押金列标题的 % 等单位，商品列沿用既有的表头归一化。
+    columns = [raw if deposit_key(raw) else key for raw, key in zip(original, keys)]
+    brand = next((str(r[1]).strip() for r in rows[:header_row] if len(r) > 1 and column_key(r[0]) == "品牌" and r[1]), None)
+    if brand and re.search(r"[/／、]", brand):
+        brand = None
+    mode = next((r[3] for r in rows[:header_row] if len(r) > 3 and r[2] == "合作模式" and r[3] in MODES), None)
+    summaries = []
+    items = []
+    named_brands = set()
+    for i, row in enumerate(rows):
+        if i == header_row:
+            continue
+        location = f"{where} 第 {i + 1} 行"
+        record = {k: v for k, v in zip(columns, row) if k} if i > header_row else {}
+        # CSV 短行的已声明实发列也应视作空白；不能转取计划数量。
+        if record:
+            for k in columns[len(row):]:
+                if k:
+                    record[k] = None
+        name = next((record[k] for k in (*NAME_KEYS, "商品名称", "name") if record.get(k)), None)
+        # 押金合计行可在商品列中占一行，本身不是商品。
+        deposit_memo = name and re.search("押金|保证金|免押", str(name)) and not any(
+            record.get(key) not in (None, "") for key in (*SHIPPED_KEYS, *QUANTITY_KEYS)
+        )
+        if not name or column_key(name) in SUMMARY_LABELS or deposit_key(name) or deposit_memo:
+            summaries.append((row, location))
+            continue
+        if brand and not record.get("品牌") and not record.get("供货商"):
+            record["品牌"] = brand
+        if mode and not record.get("合作模式") and not record.get("合作方式"):
+            record["合作模式"] = mode
+        parsed = rows_to_items([record])
+        if parsed and parsed[0]["mode"] != "采购":
+            named_brands.add(first(record.get("品牌") or record.get("brand")))
+        for item in parsed:
+            if sheet_source:
+                item["source"] = f"{sheet_source} 第 {i + 1} 行"
+            items.append(item)
+    terms = {}
+    if not items or any(it["mode"] != "采购" for it in items):
+        for row, location in summaries:
+            merge_deposit(terms, summary_deposit(row, location), where)
+    if terms:
+        if len(named_brands) != 1 or None in named_brands:
+            deposit_error(where, "表头或合计区的押金无法唯一归到一个商品品牌")
+        apply_deposit(items, next(iter(named_brands)), terms, where)
+    return items
+
+
+def load_items_from_xlsx(path):
+    from decimal import Decimal
+
+    wb = load_workbook(path, read_only=True, data_only=False)
+    cached = None
+    items = []
+    found_header = False
+    try:
+        for ws in wb:
+            cells = list(ws.iter_rows())
+            rows = [[c.value for c in row] for row in cells]
+            header = find_header(rows[:30])
+            if header is None:
+                if any(summary_deposit(row, ws.title) for row in rows):
+                    deposit_error(ws.title, "条款工作表与商品行未建立对应，请将该约定放在相应品牌商品同页或 deposits 对象")
+                continue
+            found_header = True
+            deposit_cols = {j for j, label in enumerate(rows[header[0]]) if deposit_key(label)}
+            cached_rows = None
+            for i, row in enumerate(cells):
+                after_label = False
+                for j, cell in enumerate(row):
+                    value = cell.value
+                    if value is None:
+                        continue
+                    deposit_cell = after_label or (i > header[0] and j in deposit_cols)
+                    after_label = bool(deposit_key(value))
+                    if cell.data_type == "f":
+                        if cached_rows is None:
+                            if cached is None:
+                                cached = load_workbook(path, read_only=True, data_only=True)
+                            cached_rows = list(cached[ws.title].values)
+                        value = cached_rows[i][j]
+                        if deposit_cell and value is None:
+                            deposit_error(f"{ws.title} {cell.coordinate}", "押金公式没有已计算的值，请在 Excel 中重算并保存")
+                    if deposit_cell and isinstance(value, (float, int)) and "%" in (cell.number_format or ""):
+                        value = f"{Decimal(str(value)) * 100:f}%"
+                    rows[i][j] = value
+            items.extend(parse_item_table(rows, header, ws.title, sheet_source=ws.title))
+    finally:
+        wb.close()
+        if cached is not None:
+            cached.close()
+    if not found_header:
+        die(f"{path} 里没找到「品名 + 数量」表头")
+    return items
+
+
+def load_items_from_csv(path):
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.reader(fh))
+    header = find_header(rows[:30])
+    if header is None:
+        die(f"{path} 里没找到「品名 + 数量」表头")
+    return parse_item_table(rows, header, str(path))
+
+
+def parse_text_lines(text):
+    items = []
+    for line in (text or "").splitlines():
+        line = line.strip().lstrip("-*+ ").strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^(?P<name>.+?)[\s,，\t]+(?:[×xX*]\s*)?(?P<qty>\d+)\s*(?:件|个|只|pcs)?$", line, re.I)
+        if not m:
+            m = re.match(r"^(?P<name>.+?)\s*[×xX*]\s*(?P<qty>\d+)\s*$", line)
+        if not m:
+            warn(f"读不懂这一行，跳过：{line}")
+            continue
+        items.append({"name": m.group("name").strip(), "qty": int(m.group("qty")), "qty_note": "",
+                      "brand": None, "mode": None})
+    return items
+
+
+# ---------------------------------------------------------------- 货品清单
+def load_stock(cfg, args):
+    if args.stock_ndjson:
+        print(f"货品清单用本地文件：{args.stock_ndjson}", file=sys.stderr)
+        return read_ndjson(args.stock_ndjson)
+    conf = dict(cfg.get("stock") or {})
+    if args.stock_base:
+        conf["base_token"] = args.stock_base
+    if args.stock_table:
+        conf["table_id"] = args.stock_table
+    if not conf.get("base_token") or not conf.get("table_id"):
+        die("config.json 里缺 stock.base_token / stock.table_id，或用 --stock-base/--stock-table 指定")
+    cfg["_download_base"] = conf["base_token"]
+    cfg["_download_table"] = conf["table_id"]
+    sd = state_dir(cfg, args.state_dir)
+    cache = os.path.join(sd, "stock.ndjson")
+    meta_path = os.path.join(sd, "stock.meta.json")
+    ttl = float(cfg.get("stock_cache_ttl_hours") or 12)
+    fresh = False
+    if os.path.exists(cache) and os.path.exists(meta_path):
+        try:
+            meta = json.load(open(meta_path, encoding="utf-8"))
+            age = (datetime.datetime.now() - datetime.datetime.fromisoformat(meta["pulled_at"])).total_seconds()
+            fresh = age < ttl * 3600
+        except Exception:
+            fresh = False
+    if fresh and not args.refresh_stock:
+        print(f"货品清单用缓存（{cache}，12h 内），要最新加 --refresh-stock", file=sys.stderr)
+        return read_ndjson(cache)
+    try:
+        print("从飞书拉货品清单…", file=sys.stderr)
+        rows = pull_base_records(cfg, conf["base_token"], conf["table_id"], out_path=cache)
+        json.dump({"pulled_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                   "base_token": conf["base_token"], "table_id": conf["table_id"],
+                   "count": len(rows)}, open(meta_path, "w", encoding="utf-8"), ensure_ascii=False)
+        return rows
+    except Exception as exc:  # 拉失败时尽量用旧缓存
+        if os.path.exists(cache):
+            warn(f"拉货品清单失败（{exc}），改用旧缓存 {cache}")
+            return read_ndjson(cache)
+        raise
+
+
+def build_stock_index(rows):
+    by_key = collections.defaultdict(list)
+    for row in rows:
+        brand = first(row.get("品牌"))
+        series = row.get("货品|系列") or row.get("产品名") or row.get("品名")
+        if not brand or not series:
+            continue
+        by_key[(str(brand).strip(), norm_name(series))].append(row)
+    return by_key
+
+
+def pick_stock_row(rows, mode):
+    """同款多批（寄售/采购可能混批）：优先挑该合作模式那批，再按进货时间取最新。"""
+    candidates = [r for r in rows if mode and mode in (first(r.get("合作方式")) or "")]
+    if not candidates:
+        candidates = rows
+
+    def key(row):
+        arrived = row.get("进货时间") or ""
+        images = row.get("实物图") or []
+        return (str(arrived), bool(images), num(row.get("零售价（元）")) or 0)
+
+    return max(candidates, key=key)
+
+
+def match_item(item, stock_index, all_series):
+    """返回 (brand, series, rows, score)；对不上返回 None。"""
+    name = item["name"]
+    brand = item.get("brand")
+
+    if brand:
+        series = strip_brand(name, brand)
+        rows = stock_index.get((brand, norm_name(series)))
+        if rows:
+            return brand, series, rows, 1.0
+        # 品牌对齐后做模糊
+        candidates = [(b, s) for (b, s) in stock_index if b == brand]
+        best = (0.0, None)
+        for b, s in candidates:
+            ratio = difflib.SequenceMatcher(None, norm_name(series), s).ratio()
+            if ratio > best[0]:
+                best = (ratio, (b, s))
+        if best[0] >= 0.80:
+            return best[1][0], best[1][1], stock_index[best[1]], best[0]
+        return None
+
+    # 没给品牌：先用「品牌 · 品名」整名匹配，再按品名 + 模糊
+    for (b, s), rows in stock_index.items():
+        if norm_name(f"{b} · {s}") == norm_name(name):
+            return b, s, rows, 1.0
+    if "·" in name:
+        b_cand, s_cand = [x.strip() for x in name.split("·", 1)]
+        rows = stock_index.get((b_cand, norm_name(s_cand)))
+        if rows:
+            return b_cand, s_cand, rows, 1.0
+    series = name
+    direct = all_series.get(norm_name(series))
+    if direct:
+        if len(direct) == 1:
+            b, s = direct[0]
+            return b, s, stock_index[(b, s)], 1.0
+        return None  # 同款名出现在多个品牌，必须先核实品牌
+    best = []
+    target = norm_name(series)
+    for (b, s) in stock_index:
+        ratio = max(difflib.SequenceMatcher(None, target, s).ratio(),
+                    difflib.SequenceMatcher(None, target, norm_name(f"{b} · {s}")).ratio())
+        best.append((ratio, b, s))
+    best.sort(reverse=True)
+    if best and best[0][0] >= 0.84:
+        score, b, s = best[0]
+        if any(other_brand != b and score - other_score < 0.03 for other_score, other_brand, _ in best[1:]):
+            return None
+        return b, s, stock_index[(b, s)], score
+    return None
+
+
+# ---------------------------------------------------------------- 商品图
+def _image_files_in(directory, patterns):
+    if not directory or not os.path.isdir(directory):
+        return []
+    hits = []
+    for pattern in patterns:
+        for path in sorted(glob.glob(os.path.join(directory, pattern))):
+            if os.path.isfile(path):
+                hits.append(path)
+    return hits
+
+
+def _attachment_names(rows):
+    names = []
+    for row in rows:
+        for att in row.get("实物图") or []:
+            name = att.get("name") if isinstance(att, dict) else None
+            if name:
+                names.append(name)
+    return names
+
+
+def image_candidates(cfg, rows, brand, series, extra_dirs):
+    """按「覆盖配置 → 手工目录 → 本地缓存目录」找图，命中任意一批的图即可。"""
+    record_ids = [r.get("record_id") for r in rows if r.get("record_id")]
+    patterns = []
+    for rid in record_ids:
+        patterns += [f"{rid}-1.*", f"{rid}.*"]
+    patterns += _attachment_names(rows)
+    if series:
+        patterns += [f"{series}.*", f"{series}-*.*"]
+    if brand and series:
+        patterns += [f"{brand}_{series}.*", f"{brand}·{series}.*", f"{brand} {series}.*"]
+
+    out = []
+    overrides = cfg.get("image_overrides") or {}
+    for key in [f"{brand} · {series}"] + record_ids + [series]:
+        if key and key in overrides:
+            path = cfg_path(overrides[key])
+            if os.path.exists(path):
+                out.append(path)
+
+    dirs = list(extra_dirs or [])
+    for d in cfg.get("image_cache_dirs") or []:
+        dirs.append(cfg_path(d))
+    for d in cfg.get("extra_image_dirs") or []:
+        dirs.append(cfg_path(d))
+    for d in dirs:
+        out.extend(_image_files_in(d, patterns))
+    seen, uniq = set(), []
+    for path in out:
+        if path not in seen:
+            seen.add(path)
+            uniq.append(path)
+    return uniq
+
+
+def _download_feishu_images(cfg, rows, dst_dir):
+    """用 lark-cli 把飞书实物图下载到本地；没授权 docs:document.media:download 时提醒一次。"""
+    if _DOWNLOAD_STATE.get("disabled"):
+        return []
+    saved = []
+    for row in rows:
+        rid = row.get("record_id")
+        for att in row.get("实物图") or []:
+            if not isinstance(att, dict):
+                continue
+            token = att.get("file_token")
+            name = att.get("name") or (token or "image") + ".png"
+            target = os.path.join(dst_dir, name)
+            if os.path.exists(target):
+                saved.append(target)
+                continue
+            fd, tmp = tempfile.mkstemp(suffix=os.path.splitext(name)[1] or ".bin", dir=_lark_tmpdir())
+            os.close(fd)
+            try:
+                run_lark(cfg, ["base", "+record-download-attachment", "--base-token", cfg["_download_base"],
+                               "--table-id", cfg["_download_table"], "--record-id", rid,
+                               "--file-token", token, "--output", tmp, "--overwrite", "--as", "user"])
+                if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                    os.makedirs(dst_dir, exist_ok=True)
+                    shutil.move(tmp, target)
+                    saved.append(target)
+            except RuntimeError as exc:
+                text = str(exc)
+                if "missing_scope" in text or "missing required scope" in text:
+                    _DOWNLOAD_STATE["disabled"] = True
+                    warn("没有 docs:document.media:download 授权，实物图不自动下载（用本地缓存图；"
+                         "要开启：lark-cli auth login --profile=<profile> --scope \"docs:document.media:download\"）")
+                else:
+                    warn(f"飞书实物图下载失败（{name}）：{exc}")
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+    return saved
+
+
+_DOWNLOAD_STATE = {}
+
+
+def prepare_image(src, dst):
+    """统一成正方形白底 JPEG。HEIC/MPO 用 macOS sips 先转。"""
+    path = src
+    ext = os.path.splitext(src)[1].lower()
+    tmp = None
+    if ext in (".heic", ".heif", ".mpo"):
+        fd, tmp = tempfile.mkstemp(suffix=".jpg")
+        os.close(fd)
+        subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "90", src, "--out", tmp],
+                       capture_output=True)
+        path = tmp
+    try:
+        try:
+            im = Image.open(path)
+        except Exception:
+            # 有些飞书附件名字是 .png 实际是 HEIC/其他格式；用 macOS sips 再转一次
+            fd, tmp2 = tempfile.mkstemp(suffix=".jpg")
+            os.close(fd)
+            subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "90", src, "--out", tmp2],
+                           capture_output=True)
+            if not os.path.exists(tmp2) or os.path.getsize(tmp2) == 0:
+                raise
+            im = Image.open(tmp2)
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:
+            pass
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        else:
+            im = im.convert("RGB")
+        side = max(im.size)
+        im = ImageOps.pad(im, (side, side), color=(255, 255, 255), centering=(0.5, 0.5))
+        im = im.resize((IMG_SRC_PX, IMG_SRC_PX), Image.LANCZOS)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        im.save(dst, "JPEG", quality=88, optimize=True)
+        return dst
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def resolve_image(cfg, rows, brand, series, extra_dirs):
+    sd = state_dir(cfg)
+    record_id = rows[0].get("record_id") if rows else None
+    cached = os.path.join(sd, "images", f"{record_id or norm_name(series)}.jpg")
+    candidates = image_candidates(cfg, rows, brand, series, extra_dirs)
+    if candidates and os.path.exists(cached) and os.path.getmtime(cached) >= os.path.getmtime(candidates[0]):
+        return cached
+    for raw in candidates:
+        try:
+            return prepare_image(raw, cached)
+        except Exception:
+            continue
+    if cfg.get("download_images", True) and cfg.get("_download_base"):
+        saved = _download_feishu_images(cfg, rows, os.path.join(sd, "feishu"))
+        for raw in saved:
+            try:
+                return prepare_image(raw, cached)
+            except Exception:
+                continue
+    if os.path.exists(cached):
+        return cached
+    return None
+
+
+# ---------------------------------------------------------------- 生成 xlsx
+def _col_px(ws, col_idx):
+    dimension = next((d for d in ws.column_dimensions.values() if d.min <= col_idx <= d.max), None)
+    width = (dimension.width if dimension else ws.sheet_format.defaultColWidth) or 8.43
+    return int(round(width * 7)) + 5
+
+
+def build_workbook(template, out_path, brand, date_str, mode, items, image_paths, deposit=None):
+    if not brand or re.search(r"[/／、]", brand) or any(
+        item.get("brand") != brand or item.get("mode") != mode or (item.get("qty") or 0) <= 0
+        for item in items
+    ):
+        die("一张进货单只允许一个品牌和合作模式，且每行实发数量必须大于 0")
+    wb = load_workbook(template)
+    if len(wb.worksheets) != 1:
+        die(f"模板必须只有一个工作表：{template}")
+    ws = wb.active
+    if any(cell.value is not None for row in ws.iter_rows(min_col=7) for cell in row):
+        die(f"模板明细只允许 A:F，请移除右侧的附加数据：{template}")
+    if deposit is not None:
+        from decimal import Decimal
+
+        amount = deposit["amount"]
+        if mode != "寄售" or not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
+            die("押金只接受寄售单人民币金额")
+        if amount == 0:
+            deposit = None
+
+    n = len(items)
+    delta = n + int(deposit is not None) - TEMPLATE_ROWS
+    if n != TEMPLATE_ROWS or deposit is not None:
+        # 商品和可选押金行一起移动表尾；商品边框仍只按实际商品行计算。
+        data_styles = {r: [copy(ws.cell(r, c)._style) for c in range(1, 7)] for r in (5, 6, 9)}
+        row_dimensions = {r: copy(dim) for r, dim in ws.row_dimensions.items() if r >= 5}
+        footers = []
+        for ref in list(ws.merged_cells.ranges):
+            left, top, right, bottom = range_boundaries(str(ref))
+            if top >= 10:
+                styles = {(r, c): copy(ws.cell(r, c)._style)
+                          for r in range(top, bottom + 1) for c in range(left, right + 1)}
+                footers.append((left, top, right, bottom, styles))
+                ws.unmerge_cells(str(ref))
+        if delta > 0:
+            ws.insert_rows(10, delta)
+        elif delta < 0:
+            ws.delete_rows(10 + delta, -delta)
+        for row in row_dimensions:
+            del ws.row_dimensions[row]
+        for r in range(5, 5 + n):
+            role = 5 if r == 5 else 9 if r == 4 + n else 6
+            for c, style in enumerate(data_styles[role], start=1):
+                ws.cell(r, c)._style = copy(style)
+            if role in row_dimensions:
+                dim = copy(row_dimensions[role]); dim.index = r
+                ws.row_dimensions[r] = dim
+        for row, dim in row_dimensions.items():
+            if row >= 10:
+                dim.index = row + delta
+                ws.row_dimensions[row + delta] = dim
+        for left, top, right, bottom, styles in footers:
+            ws.merge_cells(start_row=top + delta, start_column=left, end_row=bottom + delta, end_column=right)
+            for (r, c), style in styles.items():
+                ws.cell(r + delta, c)._style = style
+
+    if deposit is not None:
+        fee_row = 10 + delta
+        deposit_row = fee_row - 1
+        for column in range(1, 7):
+            cell = ws.cell(deposit_row, column)
+            cell.value = None
+            cell._style = copy(ws.cell(fee_row, column)._style)
+        ws.cell(deposit_row, 1).value = "押金（元）"
+        amount_cell = ws.cell(deposit_row, 2)
+        amount_cell.value = deposit["amount"]
+        amount_cell.number_format = '#,##0.00" 元"'
+        if fee_row in ws.row_dimensions:
+            dim = copy(ws.row_dimensions[fee_row])
+            dim.index = deposit_row
+            ws.row_dimensions[deposit_row] = dim
+
+        scope_note = deposit.get("scope_note") or ""
+        if scope_note:
+            ws.merge_cells(start_row=deposit_row, start_column=3, end_row=deposit_row, end_column=6)
+            note_cell = ws.cell(deposit_row, 3)
+            note_cell._style = copy(ws.cell(fee_row, 2)._style)
+            note_cell.number_format = "General"
+            note_cell.value = scope_note
+            note_cell.data_type = "s"
+            alignment = copy(note_cell.alignment)
+            alignment.horizontal, alignment.wrap_text = "left", True
+            note_cell.alignment = alignment
+            # 合并单元格无法自动调整行高，给较长的协议编号保留换行空间。
+            font_size = note_cell.font.sz or 10
+            width = sum(_col_px(ws, col) for col in range(3, 7)) - 10
+            chars_per_line = max(1, int(width / (font_size * 1.33)))
+            lines = sum(max(1, (len(line) + chars_per_line - 1) // chars_per_line)
+                        for line in scope_note.splitlines())
+            height = ws.row_dimensions[deposit_row].height or ws.sheet_format.defaultRowHeight or 16
+            ws.row_dimensions[deposit_row].height = max(height, lines * font_size * 1.5)
+        else:
+            ws.merge_cells(start_row=deposit_row, start_column=2, end_row=deposit_row, end_column=6)
+
+    qty = sum(it["qty"] for it in items)
+    summary = (0, qty) if mode == "寄售" else (
+        0, round(sum((it["unit"] or 0) * it["qty"] for it in items), 2), qty)
+    for row, value in enumerate(summary, start=10 + delta):
+        ws.cell(row, 2).value = value
+
+    # 单据信息
+    ws["B2"] = brand
+    ws["B3"] = date_str
+    ws["D3"] = mode
+
+    # 明细
+    for i, item in enumerate(items):
+        r = 5 + i
+        ws.cell(r, 1).value = item["name"]
+        ws.cell(r, 3).value = item["retail"]
+        ws.cell(r, 4).value = item["share"] if mode == "寄售" else item["unit"]
+        ws.cell(r, 5).value = item["qty"]
+        ws.cell(r, 6).value = item.get("note") or None
+
+    # 商品图（B 列，单元格内居中）
+    col_b_px = _col_px(ws, 2)
+    for i, img_path in enumerate(image_paths):
+        if not img_path:
+            continue
+        r = 5 + i
+        dimension = ws.row_dimensions.get(r)
+        height = dimension.height if dimension and dimension.height else ws.sheet_format.defaultRowHeight
+        row_px = int((height or 16) * 96 / 72)
+        size = max(1, min(IMG_PX, col_b_px - 4, row_px - 4))
+        off_x, off_y = (col_b_px - size) // 2, (row_px - size) // 2
+        img = XLImage(img_path)
+        img.anchor = OneCellAnchor(
+            _from=AnchorMarker(col=1, colOff=pixels_to_EMU(off_x), row=r - 1, rowOff=pixels_to_EMU(off_y)),
+            ext=XDRPositiveSize2D(pixels_to_EMU(size), pixels_to_EMU(size)),
+        )
+        ws.add_image(img)
+
+    wb.save(out_path)
+    return out_path
+
+
+# ---------------------------------------------------------------- 主流程
+def enrich(items, stock_index, all_series, cfg, strict):
+    """匹配 + 查价格/分成/图；返回 (rows, problems)。"""
+    problems = {"unmatched": [], "low_confidence": [], "no_image": [], "no_price": []}
+    out = []
+    for item in items:
+        found = match_item(item, stock_index, all_series)
+        if not found:
+            problems["unmatched"].append(item)
+            if strict:
+                continue
+            die(f"对不上货品清单：{item['name']}（加 --skip-unmatched 先跳过）", 2)
+        brand, series, rows, score = found
+        series_display = next((r.get("货品|系列") for r in rows if r.get("货品|系列")), series)
+        if score < 1.0:
+            problems["low_confidence"].append((item["name"], f"{brand} · {series}", round(score, 2)))
+        row = pick_stock_row(rows, item.get("mode"))
+        stock_mode = first(row.get("合作方式"))
+        inferred_mode = not item.get("mode")
+        mode = item.get("mode") or stock_mode
+        if mode not in MODES:
+            mode = stock_mode if stock_mode in MODES else "寄售"
+            warn(f"{item['name']} 没有合作模式，按 {mode} 处理")
+        retail = num(row.get("零售价（元）"))
+        rate = num(row.get("采购折扣率"))
+        share = num(row.get("门店分成率"))
+        cost = num(row.get("单位采购成本（元）"))
+        if mode == "寄售":
+            if share is None and rate is not None:
+                share = round(1 - rate, 4)
+            unit = round(retail * (rate if rate is not None else 0.7), 2) if retail else None
+        else:
+            unit = cost if cost else (round(retail * rate, 2) if retail and rate else None)
+        display_name = item["name"] if item["name"].startswith(brand) else f"{brand} · {series_display}"
+        if retail is None:
+            problems["no_price"].append(display_name)
+        ordered_rows = [row] + [r for r in rows if r is not row]
+        img = resolve_image(cfg, ordered_rows, brand, series_display, item.get("imgs_dir"))
+        if not img:
+            problems["no_image"].append(display_name)
+        if inferred_mode:
+            problems.setdefault("inferred_mode", []).append(f"{display_name} → {mode}")
+        out.append({
+            "name": display_name,
+            "brand": brand,
+            "series": series,
+            "mode": mode,
+            "qty": item["qty"],
+            "retail": retail,
+            "share": share,
+            "rate": rate,
+            "unit": unit,
+            "amount": round((unit or 0) * item["qty"], 2),
+            "image": img,
+            "note": item.get("qty_note") or "",
+            **({"deposit_terms": item["deposit_terms"]} if item.get("deposit_terms") is not None else {}),
+            "shipment_id": item.get("shipment_id"),
+            "record_id": row.get("record_id"),
+            "raw": row,
+        })
+    return out, problems
+
+
+def sanitize(name):
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "")).strip("_")
+
+
+def plan_groups(rows):
+    groups = collections.OrderedDict()
+    for item in rows:
+        key = (item["brand"], item["mode"])
+        groups.setdefault(key, []).append(item)
+    return groups
+
+
+def deduplicate(rows):
+    seen = collections.defaultdict(dict)
+    kept, duplicates = [], []
+    for row in rows:
+        key = (row["brand"], row["mode"], norm_name(row["series"]))
+        shipment = str(row.get("shipment_id") or "").strip()
+        existing = seen[key]
+        if shipment in existing:
+            prev = existing[shipment]
+            if prev["qty"] != row["qty"]:
+                die(f"{row['name']} 的同一发货记录数量冲突，请核对实发与发货单号", 2)
+            if row["note"] and row["note"] != prev["note"]:
+                prev["note"] = "；".join(filter(None, [prev["note"], row["note"]]))
+            duplicates.append(row["name"])
+            continue
+        if existing and (not shipment or "" in existing):
+            die(f"{row['name']} 的重复行缺少发货单号，请核对是否为同一批", 2)
+        existing[shipment] = row
+        kept.append(row)
+    return kept, duplicates
+
+
+def print_report(report):
+    files = report["files"]
+    total_qty = sum(f["qty"] for f in files)
+    total_amt = round(sum(f["amount"] for f in files), 2)
+    print(f"\n生成 {len(files)} 张单：{report['date']}，共 {total_qty} 件，货值 {total_amt} 元\n")
+    print("| 品牌 | 合作模式 | 品数 | 数量（件） | 货值（元） | 文件 |")
+    print("|---|---|---|---|---|---|")
+    for f in files:
+        print(f"| {f['brand']} | {f['mode']} | {len(f['items'])} | {f['qty']} | {f['amount']:.2f} | {os.path.basename(f['file'])} |")
+    for f in files:
+        print(f"\n### {os.path.basename(f['file'])}（{f['brand']} · {f['mode']}，{f['qty']} 件）\n")
+        if f.get("deposit"):
+            print(f"本单押金：{f['deposit']['amount']:.2f} 元\n")
+        head = "| 产品名 | 建议零售价（元） | 分成 | 单价（元） | 数量（件） |"
+        sep = "|---|---|---|---|---|"
+        if f["mode"] != "寄售":
+            head = "| 产品名 | 建议零售价（元） | 单价（元） | 数量（件） |"
+            sep = "|---|---|---|---|"
+        print(head)
+        print(sep)
+        for it in f["items"]:
+            share = f"{it['share'] * 100:.0f}%" if it.get("share") is not None else "—"
+            retail = f"{it['retail']:.2f}" if it["retail"] is not None else "—"
+            unit = f"{it['unit']:.2f}" if it["unit"] is not None else "—"
+            if f["mode"] == "寄售":
+                print(f"| {it['name']} | {retail} | {share} | {unit} | {it['qty']} |")
+            else:
+                print(f"| {it['name']} | {retail} | {unit} | {it['qty']} |")
+        if f.get("preview"):
+            print(f"\n预览：{f['preview']}")
+    problems = report.get("problems") or {}
+    if problems.get("unmatched"):
+        print("\n**没对上的品（需要补货品清单或手工指定品牌）**")
+        for it in problems["unmatched"]:
+            print(f"- {it['name']} × {it['qty']}")
+    if problems.get("low_confidence"):
+        print("\n**低置信度匹配（请核对）**")
+        for name, matched, score in problems["low_confidence"]:
+            print(f"- {name} → {matched}（{score}）")
+    if problems.get("inferred_mode"):
+        print("\n**合作模式是查货品清单推断的（输入里没写；要准就在输入里带「合作模式」列）**")
+        for row in problems["inferred_mode"]:
+            print(f"- {row}")
+    if problems.get("no_image"):
+        print("\n**没有商品图（模板里 B 列会空着）**")
+        for name in problems["no_image"]:
+            print(f"- {name}")
+    if problems.get("no_price"):
+        print("\n**货品清单里没有零售价**")
+        for name in problems["no_price"]:
+            print(f"- {name}")
+    for key, title in (("unconfirmed_qty", "待核实实发数量，未列入进货单"),
+                       ("duplicate", "重复行已合并")):
+        if problems.get(key):
+            print(f"\n**{title}**")
+            for name in problems[key]:
+                print(f"- {name}")
+    if report.get("warnings"):
+        print("\n**其他提醒**")
+        for w in report["warnings"]:
+            print(f"- {w}")
+
+
+def default_input_url(cfg):
+    conf = cfg.get("restock") or {}
+    if conf.get("url"):
+        return conf["url"]
+    if not conf.get("base_token"):
+        return None
+    url = f"https://obd4onboarding.feishu.cn/base/{conf['base_token']}"
+    if conf.get("table_id"):
+        url += f"?table={conf['table_id']}"
+        if conf.get("view_id"):
+            url += f"&view={conf['view_id']}"
+    return url
+
+
+def cmd_build(cfg, args):
+    date_str = args.date or today_str()
+    outdir = os.path.abspath(os.path.expanduser(args.outdir or cfg.get("default_outdir") or "."))
+    source = args.input or default_input_url(cfg)
+    if not source:
+        die("没给 --input，config.restock 里也没配 base_token")
+    items = load_items(cfg, source)
+    # 同批已有实发反馈时，不能用其他无实发证明的行补齐 0 或空值。
+    allow_confirmed_generic = args.confirmed_quantity and not any(it.get("qty_confirmed") for it in items)
+    for item in items:
+        item["imgs_dir"] = args.imgs_dir
+
+    if args.brand:
+        brands = {b.strip() for b in args.brand.split(",") if b.strip()}
+        items = [it for it in items if it.get("brand") in brands]
+        if not items:
+            die(f"输入里没有这些品牌：{', '.join(sorted(brands))}")
+    if args.mode:
+        keep = []
+        for it in items:
+            if it.get("mode") == args.mode:
+                keep.append(it)
+            elif it.get("mode") is None:
+                keep.append(it)  # 模式未知的先留着，匹配后按货品清单判断
+        items = keep
+    known_quantities = collections.defaultdict(set)
+    def input_key(it):
+        return (norm_name(it.get("brand")), norm_name(it["name"]), it.get("mode"), str(it.get("shipment_id") or ""))
+
+    for it in items:
+        if (it.get("qty_confirmed") or allow_confirmed_generic) and it["qty"] is not None:
+            known_quantities[input_key(it)].add(it["qty"])
+    min_qty = max(1, args.min_qty)
+    pending, ready, zero_count = [], [], 0
+    for it in items:
+        quantities = known_quantities[input_key(it)]
+        if len(quantities) > 1 or it["qty"] is None or not (it.get("qty_confirmed") or allow_confirmed_generic):
+            pending.append(it["name"] + (f"（{it['source']}）" if it.get("source") else ""))
+        elif it["qty"] >= min_qty:
+            ready.append(it)
+        elif it["qty"] == 0:
+            zero_count += 1
+    items = ready
+    if not items:
+        for name in pending:
+            warn(f"待核实实发数量：{name}")
+        die("没有已确认实发且大于 0 的商品行；普通数量列仅在人已核实实发时可用 --confirmed-quantity", 2)
+
+    stock_rows = load_stock(cfg, args)
+    stock_index = build_stock_index(stock_rows)
+    all_series = collections.defaultdict(list)
+    for brand, series in stock_index:
+        all_series[series].append((brand, series))
+    print(f"货品清单 {len(stock_rows)} 行 / {len(stock_index)} 款；本次实发 {len(items)} 行"
+          + (f"（另有 {zero_count} 行实发为 0 未列入）" if zero_count else ""), file=sys.stderr)
+
+    rows, problems = enrich(items, stock_index, all_series, cfg, strict=not args.skip_unmatched)
+    if args.mode:
+        rows = [r for r in rows if r["mode"] == args.mode]
+    terms = collections.defaultdict(list)
+    for row in rows:
+        if row["mode"] == "寄售" and "deposit_terms" in row:
+            terms[row["brand"]].append(row["deposit_terms"])
+    rows, problems["duplicate"] = deduplicate(rows)
+    problems["unconfirmed_qty"] = list(dict.fromkeys(pending))
+    groups = plan_groups(rows)
+    deposits = {}
+    for brand, mode in groups:
+        if mode == "寄售" and terms[brand]:
+            try:
+                deposit = deposit_for_order(terms[brand], groups[(brand, mode)])
+            except ValueError as exc:
+                die(f"{brand}：{exc}", 2)
+            if deposit:
+                deposits[(brand, mode)] = deposit
+    if args.dry_run:
+        report = {"date": date_str, "outdir": outdir, "files": [], "problems": problems, "dry_run": True}
+        for (brand, mode), group in groups.items():
+            report["files"].append({"brand": brand, "mode": mode, "qty": sum(g["qty"] for g in group),
+                                    "amount": round(sum(g["amount"] for g in group), 2),
+                                    "deposit": deposits.get((brand, mode)), "items": group, "file": "", "preview": ""})
+        print_report(report)
+        print("\n（--dry-run 演练，没有写文件）")
+        return report
+
+    os.makedirs(outdir, exist_ok=True)
+    preview_dir = os.path.join(outdir, "预览")
+    if not args.no_preview:
+        os.makedirs(preview_dir, exist_ok=True)
+    prefix = args.prefix or cfg.get("filename_prefix") or "onbaordingland"
+    stems = {key: f"{prefix}_{sanitize(key[0])}_{date_str}_{key[1]}清单" for key in groups}
+    if len({stem.casefold() for stem in stems.values()}) != len(stems):
+        die("拆单文件名重复，请核对品牌名称", 2)
+    report = {"date": date_str, "outdir": outdir, "files": [], "problems": problems, "warnings": []}
+    for (brand, mode), group in groups.items():
+        template = resolve_template(cfg, mode)
+        stem = stems[(brand, mode)]
+        out_path = os.path.join(outdir, stem + ".xlsx")
+        image_paths = [it["image"] for it in group]
+        build_workbook(template, out_path, brand, date_str, mode, group, image_paths, deposits.get((brand, mode)))
+        preview_path = ""
+        if not args.no_preview:
+            preview_path = os.path.join(preview_dir, stem + ".png")
+            try:
+                from preview import render
+                render(out_path, preview_path)
+            except Exception as exc:
+                warn(f"预览导出失败（{out_path}）：{exc}")
+                preview_path = ""
+        report["files"].append({
+            "brand": brand, "mode": mode,
+            "qty": sum(it["qty"] for it in group),
+            "amount": round(sum(it["amount"] for it in group), 2),
+            "deposit": deposits.get((brand, mode)), "items": group, "file": out_path, "preview": preview_path,
+        })
+        print(f"✓ {out_path}", file=sys.stderr)
+
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=1, default=str)
+        print(f"json 结果：{args.json_out}", file=sys.stderr)
+    print_report(report)
+    return report
+
+
+def cmd_render(cfg, args):
+    from preview import render
+    out = args.png or (os.path.splitext(args.xlsx)[0] + ".png")
+    render(args.xlsx, out)
+    print(out)
+
+
+def cmd_doctor(cfg, args):
+    ok = True
+    print("配置：", args.config)
+    for mode in (cfg.get("templates") or {}):
+        try:
+            path = resolve_template(cfg, mode)
+            print(f"  模板[{mode}] {path} ✓")
+        except SystemExit:
+            ok = False
+            print(f"  模板[{mode}] ✗ 找不到")
+    try:
+        out = run_lark(cfg, ["auth", "status"])
+        data = out.get("data") or out
+        print("  lark-cli 授权：", json.dumps({k: data.get(k) for k in ("appId", "defaultAs")}, ensure_ascii=False))
+    except Exception as exc:
+        ok = False
+        print("  lark-cli 授权：✗", exc)
+    sd = state_dir(cfg, getattr(args, "state_dir", None))
+    print(f"  状态目录：{sd}")
+    stock = cfg.get("stock") or {}
+    try:
+        rows = pull_base_records(cfg, stock["base_token"], stock["table_id"])
+        print(f"  货品清单：✓ {len(rows)} 行")
+    except Exception as exc:
+        ok = False
+        print(f"  货品清单：✗ {exc}")
+    print("doctor：", "通过" if ok else "有问题")
+    return 0 if ok else 2
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="onbaordingland 补货单生成器")
+    parser.add_argument("--config", help="配置文件路径，默认优先读取 ~/.config/obd-delivery-note/config.json")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_build = sub.add_parser("build", help="从补货信息生成进货单")
+    p_build.add_argument("--input", "-i",
+                         help="飞书 Base 链接 / .ndjson / .json / .xlsx / .csv / .txt / -（stdin）；"
+                              "省略则读 config.restock 里的补货表")
+    p_build.add_argument("--outdir", "-o", help="输出目录（默认取 config.default_outdir）")
+    p_build.add_argument("--date", help="单据日期 YYYYMMDD（默认今天）")
+    p_build.add_argument("--brand", help="只做这些品牌（逗号分隔）")
+    p_build.add_argument("--mode", choices=MODES, help="只做某一合作模式")
+    p_build.add_argument("--min-qty", type=int, default=1, help="小于这个数量的行跳过（默认 1）")
+    p_build.add_argument("--confirmed-quantity", action="store_true", help="没有实发字段时，显式确认输入中的数量是已核实的实发数量")
+    p_build.add_argument("--prefix", help="文件名前缀（默认 config.filename_prefix）")
+    p_build.add_argument("--skip-unmatched", action="store_true", help="对不上的品先跳过（默认报错退出）")
+    p_build.add_argument("--no-preview", action="store_true", help="不导出预览 PNG")
+    p_build.add_argument("--imgs-dir", help="手工商品图目录（文件名可用 record_id / 品名 / 品牌_品名）")
+    p_build.add_argument("--stock-ndjson", help="直接读本地货品清单 ndjson（离线/测试用）")
+    p_build.add_argument("--stock-base", help="覆盖货品清单 base_token")
+    p_build.add_argument("--stock-table", help="覆盖货品清单 table_id")
+    p_build.add_argument("--refresh-stock", action="store_true", help="强制重新拉货品清单")
+    p_build.add_argument("--dry-run", action="store_true", help="只匹配+出表，不写文件")
+    p_build.add_argument("--state-dir", help="缓存/预处理图目录（默认 config.state_dir）")
+    p_build.add_argument("--json-out", help="把完整结果写成 JSON")
+
+    p_render = sub.add_parser("render", help="把 xlsx 渲染成预览 PNG")
+    p_render.add_argument("xlsx")
+    p_render.add_argument("--png", help="输出 PNG 路径")
+
+    p_doctor = sub.add_parser("doctor", help="自检配置/授权/表可读性")
+    p_doctor.add_argument("--state-dir", help="缓存目录")
+
+    args = parser.parse_args(argv)
+    if not args.cmd:
+        parser.print_help()
+        return 1
+    if args.config:
+        args.config = os.path.expanduser(args.config)
+    else:
+        args.config = LOCAL_CONFIG_PATH if os.path.isfile(LOCAL_CONFIG_PATH) else CONFIG_PATH
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        die(f"无法读取配置 {args.config}：{exc}")
+    if args.cmd == "build":
+        cmd_build(cfg, args)
+    elif args.cmd == "render":
+        cmd_render(cfg, args)
+    elif args.cmd == "doctor":
+        return cmd_doctor(cfg, args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

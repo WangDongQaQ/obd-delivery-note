@@ -19,7 +19,8 @@
   STAGING="$(mktemp -d "$DATA/.install.XXXXXX")"
   trap 'rm -rf -- "$STAGING"' EXIT
   curl -fL https://github.com/WangDongQaQ/obd-delivery-note/releases/latest/download/obd-delivery-note.zip -o "$STAGING/skill.zip"
-  unzip -q "$STAGING/skill.zip" -d "$STAGING/skill"
+  python3 -m zipfile -e "$STAGING/skill.zip" "$STAGING/skill"
+  chmod +x "$STAGING/skill/scripts/run.sh"
   TAG="$(cat "$STAGING/skill/VERSION")"
   mkdir -p "$DATA/releases"
   TARGET="$DATA/releases/$TAG"

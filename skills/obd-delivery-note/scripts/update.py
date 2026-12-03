@@ -17,7 +17,8 @@ from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
 REPOSITORY = "WangDongQaQ/obd-delivery-note"
-API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+RELEASE_URL = f"https://github.com/{REPOSITORY}/releases"
+MANIFEST_URL = f"{RELEASE_URL}/latest/download/obd-delivery-note-update.json"
 ASSET_NAME = "obd-delivery-note.zip"
 ARCHIVE_LIMIT = 8 * 1024 * 1024
 REQUIRED_FILES = (
@@ -88,19 +89,15 @@ def unpack_release(payload: bytes, target: Path, tag: str) -> None:
 
 
 def install_latest(active: Path, data: Path) -> Path:
-    release = json.loads(read_url(API_URL, 1024 * 1024))
-    tag = release["tag_name"]
-    if release.get("draft") or release.get("prerelease") or version(tag) <= installed_version(active):
+    release = json.loads(read_url(MANIFEST_URL, 4096))
+    tag = release["version"]
+    if version(tag) <= installed_version(active):
         return active
-    asset = next((asset for asset in release["assets"] if asset["name"] == ASSET_NAME), None)
-    url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{ASSET_NAME}"
-    if not asset or asset.get("browser_download_url") != url:
-        raise ValueError("GitHub Release 缺少进货单发布包")
-    digest = asset.get("digest") or ""
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    digest = release["sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("GitHub Release 缺少有效的 SHA-256 校验值")
-    payload = read_url(url, ARCHIVE_LIMIT)
-    if "sha256:" + hashlib.sha256(payload).hexdigest() != digest:
+    payload = read_url(f"{RELEASE_URL}/download/{tag}/{ASSET_NAME}", ARCHIVE_LIMIT)
+    if hashlib.sha256(payload).hexdigest() != digest:
         raise ValueError("发布包 SHA-256 校验失败")
 
     releases = data / "releases"

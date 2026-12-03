@@ -48,20 +48,10 @@ def mocked_release(version, archive, digest=None):
         f"{version}/{update.ASSET_NAME}"
     )
     info = {
-        "tag_name": version,
-        "draft": False,
-        "prerelease": False,
-        "assets": [
-            {
-                "name": update.ASSET_NAME,
-                "state": "uploaded",
-                "browser_download_url": url,
-                "size": len(archive),
-                "digest": digest or "sha256:" + hashlib.sha256(archive).hexdigest(),
-            }
-        ],
+        "version": version,
+        "sha256": digest if digest is not None else hashlib.sha256(archive).hexdigest(),
     }
-    contents = {update.API_URL: json.dumps(info).encode(), url: archive}
+    contents = {update.MANIFEST_URL: json.dumps(info).encode(), url: archive}
     return patch.object(update, "read_url", side_effect=lambda url, max_bytes: contents[url])
 
 
@@ -129,11 +119,18 @@ class ReleaseUpdateTest(unittest.TestCase):
 
     def test_incorrect_digest_leaves_source_active(self):
         version = "v1.2.3"
-        digest = "sha256:" + "0" * 64
+        digest = "0" * 64
         with mocked_release(version, release_archive(version), digest):
             self.assertEqual(update.select_skill(self.source, self.data), self.source)
         self.assertFalse((self.data / "current").exists())
         self.assertFalse((self.data / "releases" / version).exists())
+
+    def test_malformed_manifest_digest_does_not_download_an_asset(self):
+        version = "v1.2.3"
+        with mocked_release(version, release_archive(version), "not-a-digest") as request:
+            self.assertEqual(update.select_skill(self.source, self.data), self.source)
+        request.assert_called_once()
+        self.assertFalse((self.data / "current").exists())
 
     def test_path_traversal_in_verified_archive_leaves_source_active(self):
         version = "v1.2.3"

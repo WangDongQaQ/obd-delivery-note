@@ -69,14 +69,17 @@ OBD_PYTHON="$PWD/.venv/bin/python" .venv/bin/python skills/obd-delivery-note/tes
 
 ## 发布新版
 
-更新 `skills/obd-delivery-note/VERSION`，使用 `vX.Y.Z` 格式，完成测试并将提交推送到 GitHub。把下面的 `TAG` 换成相同的版本号。发布包文件名固定为 `obd-delivery-note.zip`。
+更新 `skills/obd-delivery-note/VERSION`，使用 `vX.Y.Z` 格式，完成测试并将提交推送到 GitHub。发布时同时上传 ZIP 和含版本号、校验值的更新文件。文件名固定。
 
 ```bash
-TAG=v1.0.1
-if [ "$TAG" = "$(git show HEAD:skills/obd-delivery-note/VERSION)" ]; then
-  git archive --format=zip --output=/tmp/obd-delivery-note.zip "HEAD:skills/obd-delivery-note" &&
-    gh release create "$TAG" /tmp/obd-delivery-note.zip --target "$(git rev-parse HEAD)" --latest
-else
-  echo "TAG 必须和提交里的 VERSION 一致。"
-fi
+(
+  set -e
+  TAG="$(git show HEAD:skills/obd-delivery-note/VERSION)"
+  DIST="$(mktemp -d)"
+  git archive --format=zip --output="$DIST/obd-delivery-note.zip" "HEAD:skills/obd-delivery-note"
+  shasum -a 256 "$DIST/obd-delivery-note.zip" |
+    awk -v tag="$TAG" '{printf "{\"version\":\"%s\",\"sha256\":\"%s\"}\n", tag, $1}' > "$DIST/obd-delivery-note-update.json"
+  gh release create "$TAG" "$DIST/obd-delivery-note.zip" "$DIST/obd-delivery-note-update.json" \
+    --target "$(git rev-parse HEAD)" --latest --generate-notes
+)
 ```

@@ -20,12 +20,13 @@ ROOT = os.path.dirname(HERE)
 RUN = os.path.join(ROOT, "scripts", "run.sh")
 FIX = os.path.join(HERE, "fixtures")
 CONFIG = os.path.join(ROOT, "config.json")
+OFFLINE_ENV = dict(os.environ, OBD_DELIVERY_NOTE_NO_UPDATE="1")
 
 
 def run_build(*args, config=CONFIG):
     cmd = ["bash", RUN, "--config", config, "build", "--stock-ndjson", os.path.join(FIX, "stock.ndjson"),
            "--date", "20261117", "--confirmed-quantity", *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=OFFLINE_ENV)
     if proc.returncode != 0:
         raise AssertionError(f"build 失败：\n{proc.stdout}\n{proc.stderr}")
     return proc
@@ -206,7 +207,7 @@ class ConsignmentDepositTest(unittest.TestCase):
         proc = subprocess.run(["bash", RUN, "--config", CONFIG, "build", "--input", source, "--no-preview",
                                "--outdir", self.root, "--stock-ndjson", self.stock,
                                "--state-dir", self.root, "--date", "20261201"],
-                              text=True, capture_output=True)
+                              text=True, capture_output=True, env=OFFLINE_ENV)
         return proc
 
     def verify_amount(self, source, expected=None):

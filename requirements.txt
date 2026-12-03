@@ -1,2 +1,1 @@
-openpyxl>=3.1,<4
-Pillow>=10,<13
+-r skills/obd-delivery-note/requirements.txt

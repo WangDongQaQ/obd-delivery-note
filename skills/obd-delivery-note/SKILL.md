@@ -23,6 +23,8 @@ bash "$S/scripts/run.sh" render 某张单.xlsx --png 预览.png
 bash "$S/scripts/run.sh" doctor
 ```
 
+通过 `scripts/run.sh` 运行时，每个本机日最多检查一次 GitHub 正式 Release。有新版会校验后自动切换，检查失败则沿用当前版。自己的飞书 profile、输出目录等设置保存在本机配置里。
+
 ## 输入
 
 | 输入 | 说明 |

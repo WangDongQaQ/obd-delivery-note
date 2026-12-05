@@ -30,5 +30,11 @@
   "download_images": true,
   "template_dirs": [
     "assets/templates"
-  ]
+  ],
+  "intent": {
+    "base_token": "",
+    "plan_table_id": "tblNdHnIWu74mEIz",
+    "history_table_id": "tbl2PpDcX1fQSIY6",
+    "brand_table_id": "tblyKL6HgmII6k28"
+  }
 }

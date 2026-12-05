@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
+
 import argparse
 import collections
 import csv
@@ -209,13 +211,28 @@ def pull_base_records(cfg, base_token, table_id, view_id=None, out_path=None):
     if view_id:
         args += ["--view-id", view_id]
     try:
-        run_lark(cfg, args)
-        rows = read_ndjson(tmp)
+        rows = []
+        offset = 0
+        while True:
+            manifest = run_lark(cfg, args + ["--offset", str(offset)])
+            if manifest.get("table_id") != table_id or manifest.get("base_token") != base_token:
+                raise ValueError("飞书返回的表格 ID 与请求不一致")
+            page = read_ndjson(tmp)
+            if len(page) != manifest.get("records_count"):
+                raise ValueError("飞书导出的行数与清单不符")
+            rows.extend(page)
+            if not manifest["has_more"]:
+                break
+            next_offset = manifest["next_offset"]
+            if not isinstance(next_offset, int) or next_offset <= offset:
+                raise ValueError("飞书分页未前进")
+            offset = next_offset
     finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        for artifact in (tmp, os.path.splitext(tmp)[0] + ".manifest.json"):
+            try:
+                os.unlink(artifact)
+            except FileNotFoundError:
+                pass
     if out_path:
         write_ndjson(out_path, rows)
     return rows
@@ -231,7 +248,7 @@ def read_ndjson(path):
             try:
                 rows.append(json.loads(line))
             except ValueError:
-                continue
+                raise ValueError(f"{path} 包含无效 JSON 记录")
     return rows
 
 
@@ -289,13 +306,7 @@ def load_items_from_url(cfg, url):
         if base_token == conf.get("base_token"):
             table_id = conf.get("table_id")
         else:
-            tables = run_lark(cfg, ["base", "+table-list", "--base-token", base_token, "--as", "user"])
-            names = (tables or {}).get("data", {}).get("tables", [])
-            pick = next((t for t in names if "补货" in t.get("name", "")), None) or (names[0] if names else None)
-            if not pick:
-                die("链接里没有 table，且该 Base 里没有可用的表")
-            table_id = pick["id"]
-            warn(f"链接没带 table，使用「{pick.get('name')}」{table_id}")
+            die("此 Base 链接需要明确的 table 参数，请复制目标数据表的链接", 2)
     view_id = view.group(1) if view else None
     print(f"读飞书：base={base_token} table={table_id}" + (f" view={view_id}" if view_id else ""), file=sys.stderr)
     rows = pull_base_records(cfg, base_token, table_id, view_id)
@@ -427,6 +438,8 @@ def rows_to_items(rows):
     for row in rows:
         values = {column_key(key): value for key, value in row.items()}
         name = next((values[k] for k in (*NAME_KEYS, "商品名称", "货品|系列", "name") if values.get(k)), None)
+        if not name and any(values.get(k) not in (None, "") for k in (*SHIPPED_KEYS, *QUANTITY_KEYS)):
+            die("数量行缺少商品名称，请核对输入", 2)
         if not name or column_key(name) in SUMMARY_LABELS:
             continue
         actual_key = next((k for k in SHIPPED_KEYS if k in values), None)
@@ -539,6 +552,8 @@ def parse_item_table(rows, header, where, sheet_source=None):
         deposit_memo = name and re.search("押金|保证金|免押", str(name)) and not any(
             record.get(key) not in (None, "") for key in (*SHIPPED_KEYS, *QUANTITY_KEYS)
         )
+        if not name and any(record.get(k) not in (None, "") for k in (*SHIPPED_KEYS, *QUANTITY_KEYS)):
+            die(f"{location} 有数量但缺少品名", 2)
         if not name or column_key(name) in SUMMARY_LABELS or deposit_key(name) or deposit_memo:
             summaries.append((row, location))
             continue
@@ -631,8 +646,7 @@ def parse_text_lines(text):
         if not m:
             m = re.match(r"^(?P<name>.+?)\s*[×xX*]\s*(?P<qty>\d+)\s*$", line)
         if not m:
-            warn(f"读不懂这一行，跳过：{line}")
-            continue
+            die(f"无法识别商品行，请核对：{line}", 2)
         items.append({"name": m.group("name").strip(), "qty": int(m.group("qty")), "qty_note": "",
                       "brand": None, "mode": None})
     return items
@@ -656,12 +670,14 @@ def load_stock(cfg, args):
     cache = os.path.join(sd, "stock.ndjson")
     meta_path = os.path.join(sd, "stock.meta.json")
     ttl = float(cfg.get("stock_cache_ttl_hours") or 12)
+    cache_matches = False
     fresh = False
     if os.path.exists(cache) and os.path.exists(meta_path):
         try:
             meta = json.load(open(meta_path, encoding="utf-8"))
             age = (datetime.datetime.now() - datetime.datetime.fromisoformat(meta["pulled_at"])).total_seconds()
-            fresh = age < ttl * 3600
+            cache_matches = all(meta.get(k) == conf[k] for k in ("base_token", "table_id"))
+            fresh = cache_matches and age < ttl * 3600
         except Exception:
             fresh = False
     if fresh and not args.refresh_stock:
@@ -675,7 +691,7 @@ def load_stock(cfg, args):
                    "count": len(rows)}, open(meta_path, "w", encoding="utf-8"), ensure_ascii=False)
         return rows
     except Exception as exc:  # 拉失败时尽量用旧缓存
-        if os.path.exists(cache):
+        if cache_matches and os.path.exists(cache):
             warn(f"拉货品清单失败（{exc}），改用旧缓存 {cache}")
             return read_ndjson(cache)
         raise
@@ -688,22 +704,22 @@ def build_stock_index(rows):
         series = row.get("货品|系列") or row.get("产品名") or row.get("品名")
         if not brand or not series:
             continue
-        by_key[(str(brand).strip(), norm_name(series))].append(row)
+        by_key[(str(brand).strip(), norm_name(strip_brand(series, brand)))].append(row)
     return by_key
 
 
 def pick_stock_row(rows, mode):
     """同款多批（寄售/采购可能混批）：优先挑该合作模式那批，再按进货时间取最新。"""
-    candidates = [r for r in rows if mode and mode in (first(r.get("合作方式")) or "")]
+    candidates = [r for r in rows if not mode or first(r.get("合作方式")) == mode]
     if not candidates:
-        candidates = rows
-
-    def key(row):
-        arrived = row.get("进货时间") or ""
-        images = row.get("实物图") or []
-        return (str(arrived), bool(images), num(row.get("零售价（元）")) or 0)
-
-    return max(candidates, key=key)
+        die(f"{rows[0].get('货品|系列')} 没有对应合作模式的档案", 2)
+    newest = max(str(row.get("进货时间") or "") for row in candidates)
+    batch = [row for row in candidates if str(row.get("进货时间") or "") == newest]
+    keys = ("零售价（元）", "单位采购成本（元）", "采购折扣率", "门店分成率")
+    prices = {(first(row.get("合作方式")), *(num(row.get(k)) for k in keys)) for row in batch}
+    if len(prices) > 1:
+        die(f"{batch[0].get('货品|系列')} 同期有多个价格或合作条款，请核实", 2)
+    return batch[0]
 
 
 def match_item(item, stock_index, all_series):
@@ -713,7 +729,7 @@ def match_item(item, stock_index, all_series):
 
     if brand:
         series = strip_brand(name, brand)
-        rows = stock_index.get((brand, norm_name(series)))
+        rows = stock_index.get((brand, norm_name(strip_brand(series, brand))))
         if rows:
             return brand, series, rows, 1.0
         # 品牌对齐后做模糊
@@ -953,8 +969,6 @@ def build_workbook(template, out_path, brand, date_str, mode, items, image_paths
     if any(cell.value is not None for row in ws.iter_rows(min_col=7) for cell in row):
         die(f"模板明细只允许 A:F，请移除右侧的附加数据：{template}")
     if deposit is not None:
-        from decimal import Decimal
-
         amount = deposit["amount"]
         if mode != "寄售" or not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
             die("押金只接受寄售单人民币金额")
@@ -1037,7 +1051,7 @@ def build_workbook(template, out_path, brand, date_str, mode, items, image_paths
 
     qty = sum(it["qty"] for it in items)
     summary = (0, qty) if mode == "寄售" else (
-        0, round(sum((it["unit"] or 0) * it["qty"] for it in items), 2), qty)
+        0, sum(Decimal(str(it["unit"])) * it["qty"] for it in items), qty)
     for row, value in enumerate(summary, start=10 + delta):
         ws.cell(row, 2).value = value
 
@@ -1050,10 +1064,13 @@ def build_workbook(template, out_path, brand, date_str, mode, items, image_paths
     for i, item in enumerate(items):
         r = 5 + i
         ws.cell(r, 1).value = item["name"]
+        ws.cell(r, 1).data_type = "s"
         ws.cell(r, 3).value = item["retail"]
         ws.cell(r, 4).value = item["share"] if mode == "寄售" else item["unit"]
         ws.cell(r, 5).value = item["qty"]
         ws.cell(r, 6).value = item.get("note") or None
+        if item.get("note"):
+            ws.cell(r, 6).data_type = "s"
 
     # 商品图（B 列，单元格内居中）
     col_b_px = _col_px(ws, 2)
@@ -1073,12 +1090,60 @@ def build_workbook(template, out_path, brand, date_str, mode, items, image_paths
         )
         ws.add_image(img)
 
+    from intent import COUNT, MONEY, RATE
+    for r in range(5, 5 + n):
+        ws.cell(r, 3).number_format = MONEY
+        ws.cell(r, 4).number_format = RATE if mode == "寄售" else MONEY
+        ws.cell(r, 5).number_format = COUNT
+    for idx in range(len(summary)):
+        ws.cell(10 + delta + idx, 2).number_format = COUNT if idx == len(summary) - 1 else MONEY
     wb.save(out_path)
+    wb.close()
+    verify_workbook(out_path, brand, mode, items, deposit)
     return out_path
 
 
+def verify_workbook(path, brand, mode, items, deposit):
+    from intent import COUNT, MONEY, RATE, numeric
+    book = load_workbook(path, read_only=True)
+    try:
+        ws = book.active
+        cells = list(ws.iter_rows())
+        records = [[c.value for c in row] for row in cells]
+        if records[1][1] != brand or records[2][3] != mode:
+            raise ValueError(f"{path} 品牌或合作模式不符")
+        def check(cell, raw, kind, fmt):
+            expected = numeric(raw, kind)
+            if expected is None or cell.data_type != "n" or cell.number_format != fmt or Decimal(str(cell.value)) != expected:
+                raise ValueError(f"{brand} {cell.coordinate} {kind}或显示格式与原始明细不符")
+        for i, item in enumerate(items, 5):
+            if records[i-1][0] != item["name"]:
+                raise ValueError(f"{brand} 商品行 {i} 不一致")
+            check(cells[i - 1][2], item["retail"], "金额", MONEY)
+            if mode == "寄售":
+                check(cells[i - 1][3], item["share"], "分成", RATE)
+            else:
+                check(cells[i - 1][3], item["unit"], "金额", MONEY)
+            check(cells[i - 1][4], item["qty"], "数量", COUNT)
+        r = 5 + len(items)
+        if deposit:
+            check(cells[r - 1][1], deposit["amount"], "金额", MONEY)
+            r += 1
+        check(cells[r - 1][1], 0, "金额", MONEY)
+        r += 1
+        if mode == "采购":
+            total = sum(Decimal(str(it["unit"])) * it["qty"] for it in items)
+            check(cells[r - 1][1], total, "金额", MONEY)
+            r += 1
+        check(cells[r - 1][1], sum(it["qty"] for it in items), "数量", COUNT)
+        if any(any(v is not None for v in row) for row in records[r:]):
+            raise ValueError(f"{brand} 合计区之后出现额外数据")
+    finally:
+        book.close()
+
+
 # ---------------------------------------------------------------- 主流程
-def enrich(items, stock_index, all_series, cfg, strict):
+def enrich(items, stock_index, all_series, cfg):
     """匹配 + 查价格/分成/图；返回 (rows, problems)。"""
     problems = {"unmatched": [], "low_confidence": [], "no_image": [], "no_price": []}
     out = []
@@ -1086,13 +1151,11 @@ def enrich(items, stock_index, all_series, cfg, strict):
         found = match_item(item, stock_index, all_series)
         if not found:
             problems["unmatched"].append(item)
-            if strict:
-                continue
-            die(f"对不上货品清单：{item['name']}（加 --skip-unmatched 先跳过）", 2)
+            continue
         brand, series, rows, score = found
         series_display = next((r.get("货品|系列") for r in rows if r.get("货品|系列")), series)
         if score < 1.0:
-            problems["low_confidence"].append((item["name"], f"{brand} · {series}", round(score, 2)))
+            die(f"{item['name']} 只有近似匹配（{brand} · {series_display}），请核实规格", 2)
         row = pick_stock_row(rows, item.get("mode"))
         stock_mode = first(row.get("合作方式"))
         inferred_mode = not item.get("mode")
@@ -1100,19 +1163,26 @@ def enrich(items, stock_index, all_series, cfg, strict):
         if mode not in MODES:
             mode = stock_mode if stock_mode in MODES else "寄售"
             warn(f"{item['name']} 没有合作模式，按 {mode} 处理")
-        retail = num(row.get("零售价（元）"))
-        rate = num(row.get("采购折扣率"))
-        share = num(row.get("门店分成率"))
-        cost = num(row.get("单位采购成本（元）"))
+        from intent import numeric
+        def stock_value(key, kind):
+            value = row.get(key)
+            parsed = numeric(value, kind) if value not in (None, "") else None
+            return float(parsed) if parsed is not None else None
+        retail = stock_value("零售价（元）", "金额")
+        rate = stock_value("采购折扣率", "分成")
+        share = stock_value("门店分成率", "分成")
+        cost = stock_value("单位采购成本（元）", "金额") if mode == "采购" else None
         if mode == "寄售":
             if share is None and rate is not None:
                 share = round(1 - rate, 4)
             unit = round(retail * (rate if rate is not None else 0.7), 2) if retail else None
         else:
-            unit = cost if cost else (round(retail * rate, 2) if retail and rate else None)
-        display_name = item["name"] if item["name"].startswith(brand) else f"{brand} · {series_display}"
-        if retail is None:
-            problems["no_price"].append(display_name)
+            if cost is None:
+                die(f"{item['name']} 缺少有效单位采购成本，请核实", 2)
+            unit = cost
+        display_name = item["name"] if item["name"].startswith(brand) else f"{brand} · {strip_brand(series_display, brand)}"
+        if retail is None or (mode == "寄售" and share is None):
+            die(f"{display_name} 的零售价或寄售分成待核实", 2)
         ordered_rows = [row] + [r for r in rows if r is not row]
         img = resolve_image(cfg, ordered_rows, brand, series_display, item.get("imgs_dir"))
         if not img:
@@ -1195,7 +1265,7 @@ def print_report(report):
         print(head)
         print(sep)
         for it in f["items"]:
-            share = f"{it['share'] * 100:.0f}%" if it.get("share") is not None else "—"
+            share = f"{it['share'] * 100:.2f}%" if it.get("share") is not None else "—"
             retail = f"{it['retail']:.2f}" if it["retail"] is not None else "—"
             unit = f"{it['unit']:.2f}" if it["unit"] is not None else "—"
             if f["mode"] == "寄售":
@@ -1307,9 +1377,15 @@ def cmd_build(cfg, args):
     print(f"货品清单 {len(stock_rows)} 行 / {len(stock_index)} 款；本次实发 {len(items)} 行"
           + (f"（另有 {zero_count} 行实发为 0 未列入）" if zero_count else ""), file=sys.stderr)
 
-    rows, problems = enrich(items, stock_index, all_series, cfg, strict=not args.skip_unmatched)
+    rows, problems = enrich(items, stock_index, all_series, cfg)
+    if problems["unmatched"] and not args.skip_unmatched:
+        die("以下商品未匹配，暂缓生成：" + "、".join(it["name"] for it in problems["unmatched"]), 2)
+    if not rows:
+        die("没有匹配的商品", 2)
     if args.mode:
         rows = [r for r in rows if r["mode"] == args.mode]
+    if not rows:
+        die("过滤后没有可出单商品", 2)
     terms = collections.defaultdict(list)
     for row in rows:
         if row["mode"] == "寄售" and "deposit_terms" in row:
@@ -1345,28 +1421,36 @@ def cmd_build(cfg, args):
     if len({stem.casefold() for stem in stems.values()}) != len(stems):
         die("拆单文件名重复，请核对品牌名称", 2)
     report = {"date": date_str, "outdir": outdir, "files": [], "problems": problems, "warnings": []}
-    for (brand, mode), group in groups.items():
-        template = resolve_template(cfg, mode)
-        stem = stems[(brand, mode)]
-        out_path = os.path.join(outdir, stem + ".xlsx")
-        image_paths = [it["image"] for it in group]
-        build_workbook(template, out_path, brand, date_str, mode, group, image_paths, deposits.get((brand, mode)))
-        preview_path = ""
-        if not args.no_preview:
-            preview_path = os.path.join(preview_dir, stem + ".png")
-            try:
-                from preview import render
-                render(out_path, preview_path)
-            except Exception as exc:
-                warn(f"预览导出失败（{out_path}）：{exc}")
-                preview_path = ""
-        report["files"].append({
-            "brand": brand, "mode": mode,
-            "qty": sum(it["qty"] for it in group),
-            "amount": round(sum(it["amount"] for it in group), 2),
-            "deposit": deposits.get((brand, mode)), "items": group, "file": out_path, "preview": preview_path,
-        })
-        print(f"✓ {out_path}", file=sys.stderr)
+    with tempfile.TemporaryDirectory(dir=outdir) as stage:
+        for (brand, mode), group in groups.items():
+            template = resolve_template(cfg, mode)
+            stem = stems[(brand, mode)]
+            out_path = os.path.join(outdir, stem + ".xlsx")
+            image_paths = [it["image"] for it in group]
+            staged = os.path.join(stage, stem + ".xlsx")
+            build_workbook(template, staged, brand, date_str, mode, group, image_paths, deposits.get((brand, mode)))
+            preview_path = ""
+            if not args.no_preview:
+                preview_path = os.path.join(preview_dir, stem + ".png")
+                try:
+                    from preview import render
+                    render(staged, os.path.join(stage, stem + ".png"))
+                except Exception as exc:
+                    warn(f"预览导出失败（{out_path}）：{exc}")
+                    preview_path = ""
+            report["files"].append({
+                "brand": brand, "mode": mode,
+                "qty": sum(it["qty"] for it in group),
+                "amount": round(sum(it["amount"] for it in group), 2),
+                "deposit": deposits.get((brand, mode)), "items": group, "file": out_path, "preview": preview_path,
+            })
+
+
+        for f in report["files"]:
+            for key in ("file", "preview"):
+                if f[key]:
+                    os.replace(os.path.join(stage, os.path.basename(f[key])), f[key])
+            print(f"✓ {f['file']}", file=sys.stderr)
 
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as fh:
@@ -1441,6 +1525,12 @@ def main(argv=None):
     p_build.add_argument("--state-dir", help="缓存/预处理图目录（默认 config.state_dir）")
     p_build.add_argument("--json-out", help="把完整结果写成 JSON")
 
+    plan = sub.add_parser("plan", help="按需求数量生成意向补货单并回读审核")
+    plan.add_argument("--input", "-i", help="JSON/NDJSON/CSV/XLSX 或标签文本；省略则读配置的需求表")
+    plan.add_argument("--base", help="货盘管理 Base token")
+    plan.add_argument("--dry-run", action="store_true", help="回读审核后输出文字明细")
+    plan.add_argument("--outdir", "-o", help="审核通过后输出批次目录的位置")
+
     p_render = sub.add_parser("render", help="把 xlsx 渲染成预览 PNG")
     p_render.add_argument("xlsx")
     p_render.add_argument("--png", help="输出 PNG 路径")
@@ -1460,8 +1550,29 @@ def main(argv=None):
         cfg = load_config(args.config)
     except (OSError, ValueError) as exc:
         die(f"无法读取配置 {args.config}：{exc}")
-    if args.cmd == "build":
-        cmd_build(cfg, args)
+    if args.cmd == "plan":
+        from intent import run
+        try:
+            if args.base and "://" in args.base:
+                from urllib.parse import urlparse
+                parts = urlparse(args.base).path.strip("/").split("/")
+                if len(parts) != 2 or parts[0] not in ("base", "wiki"):
+                    die("--base 需要 Base token、Base 链接或知识库多维表格链接", 2)
+                if parts[0] == "wiki":
+                    node = run_lark(cfg, ["wiki", "+node-get", "--node-token", parts[1], "--as", "user"])["data"]
+                    if node.get("obj_type") != "bitable":
+                        die("知识库链接没有指向多维表格", 2)
+                    args.base = node["obj_token"]
+                else:
+                    args.base = parts[1]
+            run(cfg, args, pull_base_records, sanitize)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, InvalidOperation) as exc:
+            die(str(exc), 2)
+    elif args.cmd == "build":
+        try:
+            cmd_build(cfg, args)
+        except (ValueError, InvalidOperation) as exc:
+            die(str(exc), 2)
     elif args.cmd == "render":
         cmd_render(cfg, args)
     elif args.cmd == "doctor":

@@ -58,7 +58,7 @@ def _cell_text(cell):
     nf = cell.number_format or "General"
     if isinstance(v, (int, float)):
         if "%" in nf:
-            return f"{v * 100:.0f}%"
+            return f"{v * 100:.2f}%" if ".00%" in nf else f"{v * 100:.0f}%"
         # 自定义数字格式里的字面量（如 #,##0.##" 元" → 后缀「 元」）
         literal = ""
         m = re.search(r'"([^"]*)"', nf)

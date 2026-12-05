@@ -23,7 +23,7 @@ ASSET_NAME = "obd-delivery-note.zip"
 ARCHIVE_LIMIT = 8 * 1024 * 1024
 REQUIRED_FILES = (
     "SKILL.md", "VERSION", "config.json", "scripts/run.sh", "scripts/update.py",
-    "scripts/delivery_note.py", "scripts/deposit.py", "scripts/preview.py",
+    "scripts/delivery_note.py", "scripts/intent.py", "scripts/deposit.py", "scripts/preview.py",
 )
 
 

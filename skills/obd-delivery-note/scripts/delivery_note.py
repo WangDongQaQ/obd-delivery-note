@@ -158,8 +158,10 @@ def run_lark(cfg, args, timeout=180):
     cmd += args
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError:
-        die(f"找不到 {exe}，先装 lark-cli 并授权（见 lark-shared skill）")
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"找不到 {exe}，无法读取飞书") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"读取飞书超时（{timeout} 秒）") from exc
     out, err = proc.stdout.strip(), proc.stderr.strip()
     payload = None
     for blob in (out, err):
@@ -302,20 +304,25 @@ def write_ndjson(path, rows):
 
 
 # ---------------------------------------------------------------- 补货信息读入
-def load_items(cfg, source):
+def load_items(cfg, source, final=False):
     """支持：飞书 Base 链接 / ndjson / json / xlsx / csv / 文本（- 为 stdin）。"""
+    def read_text(text):
+        if final:
+            from intent import text_rows
+            return rows_to_items(text_rows(text, source), final=True)
+        return parse_text_lines(text)
     if source == "-":
-        return parse_text_lines(sys.stdin.read())
+        return read_text(sys.stdin.read())
     if re.match(r"^https?://", source):
-        return load_items_from_url(cfg, source)
+        return load_items_from_url(cfg, source, final)
     ext = os.path.splitext(source)[1].lower()
     if ext in (".ndjson", ".jsonl"):
-        return rows_to_items(read_ndjson(source))
+        return rows_to_items(read_ndjson(source), final)
     if ext == ".json":
         with open(source, encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
-            items = rows_to_items(data.get("items") or data.get("records") or data.get("rows") or [])
+            items = rows_to_items(data.get("items") or data.get("records") or data.get("rows") or [], final)
             deposits = data.get("deposits", {})
             if not isinstance(deposits, dict):
                 die("JSON 的 deposits 须按品牌填写，例如 {\"品牌名\": {\"rate\": \"30%\", \"base\": 400}}", 2)
@@ -324,18 +331,18 @@ def load_items(cfg, source):
                     die("deposits 中的押金约定缺少品牌名", 2)
                 apply_deposit(items, brand, parse_deposit_object(terms, brand), source)
             return items
-        return rows_to_items(data)
+        return rows_to_items(data, final)
     if ext in (".xlsx", ".xlsm"):
-        return load_items_from_xlsx(source)
+        return load_items_from_xlsx(source, final)
     if ext == ".csv":
-        return load_items_from_csv(source)
+        return load_items_from_csv(source, final)
     if ext in (".txt", ".md", ".text"):
         with open(source, encoding="utf-8") as fh:
-            return parse_text_lines(fh.read())
+            return read_text(fh.read())
     die(f"不认识的输入：{source}（支持 Base 链接 / .ndjson / .json / .xlsx / .csv / .txt）")
 
 
-def load_items_from_url(cfg, url):
+def load_items_from_url(cfg, url, final=False):
     base = re.search(r"/base/([A-Za-z0-9]+)", url)
     table = re.search(r"[?&]table=([A-Za-z0-9]+)", url)
     view = re.search(r"[?&]view=([A-Za-z0-9]+)", url)
@@ -343,6 +350,8 @@ def load_items_from_url(cfg, url):
         die(f"链接里找不到 base_token：{url}")
     base_token = base.group(1)
     table_id = table.group(1) if table else None
+    if final and not table_id:
+        die("归档需要本次明确的飞书子表链接", 2)
     if not table_id:
         conf = cfg.get("restock", {})
         if base_token == conf.get("base_token"):
@@ -352,7 +361,7 @@ def load_items_from_url(cfg, url):
     view_id = view.group(1) if view else None
     print(f"读飞书：base={base_token} table={table_id}" + (f" view={view_id}" if view_id else ""), file=sys.stderr)
     rows = pull_base_records(cfg, base_token, table_id, view_id)
-    return rows_to_items(rows)
+    return rows_to_items(rows, final)
 
 
 DEPOSIT_COLUMNS = {
@@ -475,12 +484,44 @@ def apply_deposit(items, brand, terms, where):
         merge_deposit(item.setdefault("deposit_terms", {}), terms, where)
 
 
-def rows_to_items(rows):
+FINAL_QTY_KEYS = ("最终数量", "确认数量", "最终补货量", "归档数量")
+PLAN_QTY_KEYS = ("需求补货量", "计划数量")
+FINAL_UNIT_KEYS = ("进货价", "采购单价", "单价", "单位采购成本", "unit")
+FINAL_RETAIL_KEYS = ("建议零售价", "零售价", "retail")
+FINAL_SHARE_KEYS = ("我方分成", "我方分成率", "门店分成率", "share")
+
+
+def final_column(key):
+    label = str(key or "").strip()
+    if label == "品牌（检索）":
+        return label
+    if "分成" in label or "分账" in label:
+        if re.search(r"我方|门店|obd", label, re.I):
+            return "我方分成"
+        # Preserve whose percentage this is instead of stripping its parenthetical label.
+        return label
+    return column_key(key)
+
+
+def final_values(row):
+    """保留等义列的冲突；同值允许不同表头拼写。"""
+    result = {}
+    for key, value in row.items():
+        name = final_column(key)
+        if name in result and value not in (None, "") and result[name] not in (None, "", value):
+            raise ValueError(f"列名归一后 {key} 的值冲突，请核实")
+        if value not in (None, "") or name not in result:
+            result[name] = value
+    return result
+
+
+def rows_to_items(rows, final=False):
     items = []
+    qty_keys = (*SHIPPED_KEYS, *QUANTITY_KEYS, *(FINAL_QTY_KEYS + PLAN_QTY_KEYS if final else ()))
     for row in rows:
-        values = {column_key(key): value for key, value in row.items()}
-        name = next((values[k] for k in (*NAME_KEYS, "商品名称", "货品|系列", "name") if values.get(k)), None)
-        if not name and any(values.get(k) not in (None, "") for k in (*SHIPPED_KEYS, *QUANTITY_KEYS)):
+        values = final_values(row) if final else {column_key(key): value for key, value in row.items()}
+        name = next((values[k] for k in (*NAME_KEYS, "商品", "商品名称", "货品|系列", "name") if values.get(k)), None)
+        if not name and any(values.get(k) not in (None, "") for k in qty_keys):
             die("数量行缺少商品名称，请核对输入", 2)
         if not name or column_key(name) in SUMMARY_LABELS:
             continue
@@ -495,6 +536,39 @@ def rows_to_items(rows):
             actual_key = actual_key or "状态"
         brand = first(values.get("品牌") or values.get("供货商") or values.get("brand"))
         mode = first(values.get("合作模式") or values.get("合作方式") or values.get("mode"))
+        if final:
+            from intent import numeric_alias, text_alias, text_brand, variants
+            unclear_share = [k for k, v in values.items() if ("分成" in k or "分账" in k) and
+                             k not in FINAL_SHARE_KEYS and v not in (None, "")]
+            if unclear_share and numeric_alias(values, FINAL_SHARE_KEYS, "分成") is None:
+                raise ValueError(f"{name} 只有{'、'.join(unclear_share)}，请明确本批我方分成")
+            # Only compare equivalent quantities. An explicitly confirmed count supersedes the old plan.
+            for keys in (FINAL_QTY_KEYS, SHIPPED_KEYS, QUANTITY_KEYS, PLAN_QTY_KEYS):
+                if any(values.get(k) not in (None, "") for k in keys):
+                    qty = numeric_alias(values, keys, "数量")
+                    break
+            if qty is None:
+                raise ValueError(f"{name} 缺少最终数量")
+            if (status in UNSHIPPED or note in UNSHIPPED) and qty > 0:
+                raise ValueError(f"{name} 正数量与未发货标注冲突，请核实")
+            qty = int(qty)
+            actual_key = "最终数量"
+            mode = text_alias(values, ("合作模式", "合作方式", "mode"))
+            if mode and mode not in MODES:
+                raise ValueError(f"{name} 的合作模式“{mode}”待明确")
+            brand = text_brand(values)
+            if not brand and " · " in str(name):
+                brand = str(name).split(" · ", 1)[0].strip()
+            if not brand:
+                raise ValueError(f"{name} 缺少品牌，请补充本批品牌")
+            name = text_alias(values, (*NAME_KEYS, "商品", "商品名称", "货品|系列", "name"))
+            dims = variants(row)
+            values_for_final = {
+                "confirmed_unit": numeric_alias(values, FINAL_UNIT_KEYS, "金额"),
+                "confirmed_retail": numeric_alias(values, FINAL_RETAIL_KEYS, "金额"),
+                "confirmed_share": numeric_alias(values, FINAL_SHARE_KEYS, "分成"),
+                "variants": dims,
+            }
         terms = {}
         if mode != "采购":
             for label, val in row.items():
@@ -516,6 +590,7 @@ def rows_to_items(rows):
             "mode": mode if mode in MODES else None,
             "shipment_id": values.get("发货单号") or values.get("shipment_id"),
             "raw": row,
+            **(values_for_final if final else {}),
             **({"deposit_terms": terms} if terms else {}),
         })
     return items
@@ -537,11 +612,12 @@ def parse_shipped_qty(value):
     return int(match.group(1).replace(",", "").split(".")[0])
 
 
-def find_header(rows):
+def find_header(rows, final=False):
+    qty_keys = (*SHIPPED_KEYS, *QUANTITY_KEYS, *(FINAL_QTY_KEYS + PLAN_QTY_KEYS if final else ()))
     for i, values in enumerate(rows):
         keys = tuple(column_key(value) for value in values)
-        if any(k in (*NAME_KEYS, "商品名称", "name") for k in keys) and any(
-            k in (*SHIPPED_KEYS, *QUANTITY_KEYS) for k in keys
+        if any(k in (*NAME_KEYS, "商品", "商品名称", "name") for k in keys) and any(
+            k in qty_keys for k in keys
         ):
             return i, keys
     return None
@@ -567,15 +643,27 @@ def summary_deposit(row, where):
     return terms
 
 
-def parse_item_table(rows, header, where, sheet_source=None):
+def parse_item_table(rows, header, where, sheet_source=None, final=False):
     header_row, keys = header
     original = rows[header_row]
     # 保留押金列标题的 % 等单位，商品列沿用既有的表头归一化。
-    columns = [raw if deposit_key(raw) else key for raw, key in zip(original, keys)]
+    columns = [raw if deposit_key(raw) else final_column(raw) if final else key for raw, key in zip(original, keys)]
     brand = next((str(r[1]).strip() for r in rows[:header_row] if len(r) > 1 and column_key(r[0]) == "品牌" and r[1]), None)
     if brand and re.search(r"[/／、]", brand):
         brand = None
     mode = next((r[3] for r in rows[:header_row] if len(r) > 3 and r[2] == "合作模式" and r[3] in MODES), None)
+    if final:
+        from intent import check_headers
+        check_headers(columns, where)
+        for row in rows[:header_row]:
+            if len(row) >= 3 and row[0] == "意向补货单":
+                brand, mode = row[1], row[2]
+            for label, value in zip(row, row[1:]):
+                if label in ("合作模式", "合作方式") and value in MODES:
+                    if mode and mode != value:
+                        raise ValueError(f"{where} 表头合作模式冲突")
+                    mode = value
+    qty_keys = (*SHIPPED_KEYS, *QUANTITY_KEYS, *(FINAL_QTY_KEYS + PLAN_QTY_KEYS if final else ()))
     summaries = []
     items = []
     named_brands = set()
@@ -589,21 +677,33 @@ def parse_item_table(rows, header, where, sheet_source=None):
             for k in columns[len(row):]:
                 if k:
                     record[k] = None
-        name = next((record[k] for k in (*NAME_KEYS, "商品名称", "name") if record.get(k)), None)
+        name = next((record[k] for k in (*NAME_KEYS, "商品", "商品名称", "name") if record.get(k)), None)
         # 押金合计行可在商品列中占一行，本身不是商品。
         deposit_memo = name and re.search("押金|保证金|免押", str(name)) and not any(
             record.get(key) not in (None, "") for key in (*SHIPPED_KEYS, *QUANTITY_KEYS)
         )
-        if not name and any(record.get(k) not in (None, "") for k in (*SHIPPED_KEYS, *QUANTITY_KEYS)):
+        if not name and any(record.get(k) not in (None, "") for k in qty_keys):
             die(f"{location} 有数量但缺少品名", 2)
         if not name or column_key(name) in SUMMARY_LABELS or deposit_key(name) or deposit_memo:
             summaries.append((row, location))
             continue
-        if brand and not record.get("品牌") and not record.get("供货商"):
+        if brand and not record.get("品牌") and (final or not record.get("供货商")):
             record["品牌"] = brand
         if mode and not record.get("合作模式") and not record.get("合作方式"):
             record["合作模式"] = mode
-        parsed = rows_to_items([record])
+        if final and header_row and rows[0][0] == "意向补货单":
+            # Our intent form renders separate variant columns in the name for readability.
+            from intent import VARIANT_KEYS
+            suffix = re.fullmatch(r"(.+)（([^（）]+)）", str(name))
+            if suffix:
+                parts = [v.partition("=") for v in suffix[2].split("，")]
+                if all(k in VARIANT_KEYS and eq and v for k, eq, v in parts):
+                    record["商品名称"] = suffix[1]
+                    for k, _, v in parts:
+                        if k in record and record[k] not in (None, "", v):
+                            raise ValueError(f"{location} 商品名中的{k}与独立列冲突")
+                        record[k] = v
+        parsed = rows_to_items([record], final)
         if parsed and parsed[0]["mode"] != "采购":
             named_brands.add(first(record.get("品牌") or record.get("brand")))
         for item in parsed:
@@ -621,7 +721,7 @@ def parse_item_table(rows, header, where, sheet_source=None):
     return items
 
 
-def load_items_from_xlsx(path):
+def load_items_from_xlsx(path, final=False):
     from decimal import Decimal
 
     wb = load_workbook(path, read_only=True, data_only=False)
@@ -632,10 +732,12 @@ def load_items_from_xlsx(path):
         for ws in wb:
             cells = list(ws.iter_rows())
             rows = [[c.value for c in row] for row in cells]
-            header = find_header(rows[:30])
+            header = find_header(rows[:30], final)
             if header is None:
                 if any(summary_deposit(row, ws.title) for row in rows):
                     deposit_error(ws.title, "条款工作表与商品行未建立对应，请将该约定放在相应品牌商品同页或 deposits 对象")
+                if final and any(any(v not in (None, "") for v in row) for row in rows):
+                    die(f"{ws.title} 有内容但无法识别归档明细表头，请明确哪些行属于本单", 2)
                 continue
             found_header = True
             deposit_cols = {j for j, label in enumerate(rows[header[0]]) if deposit_key(label)}
@@ -654,12 +756,14 @@ def load_items_from_xlsx(path):
                                 cached = load_workbook(path, read_only=True, data_only=True)
                             cached_rows = list(cached[ws.title].values)
                         value = cached_rows[i][j]
+                        if final and value is None:
+                            raise ValueError(f"{ws.title} {cell.coordinate} 公式没有计算值，请重算后保存")
                         if deposit_cell and value is None:
                             deposit_error(f"{ws.title} {cell.coordinate}", "押金公式没有已计算的值，请在 Excel 中重算并保存")
                     if deposit_cell and isinstance(value, (float, int)) and "%" in (cell.number_format or ""):
                         value = f"{Decimal(str(value)) * 100:f}%"
                     rows[i][j] = value
-            items.extend(parse_item_table(rows, header, ws.title, sheet_source=ws.title))
+            items.extend(parse_item_table(rows, header, ws.title, sheet_source=ws.title, final=final))
     finally:
         wb.close()
         if cached is not None:
@@ -669,13 +773,13 @@ def load_items_from_xlsx(path):
     return items
 
 
-def load_items_from_csv(path):
+def load_items_from_csv(path, final=False):
     with open(path, encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.reader(fh))
-    header = find_header(rows[:30])
+    header = find_header(rows[:30], final)
     if header is None:
         die(f"{path} 里没找到「品名 + 数量」表头")
-    return parse_item_table(rows, header, str(path))
+    return parse_item_table(rows, header, str(path), final=final)
 
 
 def parse_text_lines(text):
@@ -1263,6 +1367,86 @@ def enrich(items, stock_index, all_series, cfg):
     return out, problems
 
 
+def archive_lines(cfg, args, items):
+    from intent import product_names, same_item, variants
+    from decimal import ROUND_HALF_UP
+
+    prepared, issues = [], []
+    ignored = 0
+    for item in items:
+        if item["qty"] is None:
+            issues.append(f"{item['name']} 缺少有效的最终数量")
+            continue
+        if item["qty"] == 0:
+            ignored += 1
+            continue
+        mode = item.get("mode") or args.mode
+        if mode not in MODES:
+            issues.append(f"{item['name']} 缺少本批采购／寄售模式")
+            continue
+        if not item.get("brand"):
+            issues.append(f"{item['name']} 缺少本批品牌")
+            continue
+        item["mode"] = mode
+        prepared.append(item)
+    if issues:
+        raise ValueError("归档待核实：" + "；".join(issues))
+    if not prepared:
+        raise ValueError("没有大于零的最终数量")
+
+    def incomplete(it):
+        term = "confirmed_share" if it["mode"] == "寄售" else "confirmed_unit"
+        return it.get("confirmed_retail") is None or it.get(term) is None
+
+    stock = load_stock(cfg, args) if args.stock_ndjson or any(incomplete(it) for it in prepared) else []
+    rows = []
+    problems = {"no_image": [], "stock_fields": []}
+    for item in prepared:
+        brand, mode, name = item["brand"], item["mode"], item["name"]
+        dims = item.get("variants", {})
+        names = product_names(name, [brand])
+        matches = []
+        for row in stock:
+            if first(row.get("品牌")) != brand or first(row.get("合作方式")) != mode:
+                continue
+            sku = row.get("货品|系列") or row.get("产品名") or row.get("品名")
+            if sku and same_item(names, dims, product_names(sku, [brand]), variants(row)):
+                matches.append(row)
+        newest = max((str(r.get("进货时间") or "") for r in matches), default="")
+        batch = [r for r in matches if str(r.get("进货时间") or "") == newest]
+        def confirmed_or_stock(label, key, kind):
+            value = item.get(label)
+            if value is not None:
+                return value
+            values = {Decimal(str(v)) for r in batch if (v := stock_value(r, key, kind)) is not None}
+            if len(values) != 1:
+                reason = "未查到" if not values else "发现相互冲突的"
+                raise ValueError(f"{brand} · {name} {mode}：{reason} {key}，请提供本批确认值")
+            problems["stock_fields"].append(f"{brand} · {name} / {key} / {newest or '无日期'}")
+            return values.pop()
+        retail = confirmed_or_stock("confirmed_retail", "零售价（元）", "金额")
+        if mode == "寄售":
+            share = confirmed_or_stock("confirmed_share", "门店分成率", "分成")
+            rate = 1 - share
+            unit = item.get("confirmed_unit")
+            if unit is None:
+                unit = (retail * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            share = rate = None
+            unit = confirmed_or_stock("confirmed_unit", "单位采购成本（元）", "金额")
+        details = "，".join(f"{k}={v}" for k, v in dims.items())
+        series = f"{name}（{details}）" if details else name
+        display = series if series.startswith(brand + " · ") else f"{brand} · {series}"
+        image = resolve_image(cfg, matches, brand, series, args.imgs_dir)
+        if not image:
+            problems["no_image"].append(display)
+        rows.append({**item, "name": display, "series": series, "retail": retail, "unit": unit,
+                     "share": share, "rate": rate, "image": image, "note": item.get("qty_note") or "",
+                     "amount": unit * item["qty"]})
+    print(f"本批归档 {len(rows)} 行，零数量排除 {ignored} 行", file=sys.stderr)
+    return rows, problems
+
+
 def sanitize(name):
     return re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "")).strip("_")
 
@@ -1340,6 +1524,10 @@ def print_report(report):
         print("\n**合作模式是查货品清单推断的（输入里没写；要准就在输入里带「合作模式」列）**")
         for row in problems["inferred_mode"]:
             print(f"- {row}")
+    if problems.get("stock_fields"):
+        print("\n**从货品清单补入的字段**")
+        for row in problems["stock_fields"]:
+            print(f"- {row}")
     if problems.get("no_image"):
         print("\n**没有商品图（模板里 B 列会空着）**")
         for name in problems["no_image"]:
@@ -1374,13 +1562,7 @@ def default_input_url(cfg):
     return url
 
 
-def cmd_build(cfg, args):
-    date_str = args.date or today_str()
-    outdir = os.path.abspath(os.path.expanduser(args.outdir or cfg.get("default_outdir") or "."))
-    source = args.input or default_input_url(cfg)
-    if not source:
-        die("没给 --input，config.restock 里也没配 base_token")
-    items = load_items(cfg, source)
+def shipment_lines(cfg, args, items):
     # 同批已有实发反馈时，不能用其他无实发证明的行补齐 0 或空值。
     allow_confirmed_generic = args.confirmed_quantity and not any(it.get("qty_confirmed") for it in items)
     for item in items:
@@ -1439,12 +1621,32 @@ def cmd_build(cfg, args):
         rows = [r for r in rows if r["mode"] == args.mode]
     if not rows:
         die("过滤后没有可出单商品", 2)
+    problems["unconfirmed_qty"] = list(dict.fromkeys(pending))
+    return rows, problems
+
+
+def cmd_build(cfg, args):
+    date_str = args.date or today_str()
+    outdir = os.path.abspath(os.path.expanduser(args.outdir or cfg.get("default_outdir") or "."))
+    if args.final and not args.input:
+        raise ValueError("归档请提供本批最终表或已确认的明细")
+    source = args.input or default_input_url(cfg)
+    if not source:
+        die("没给 --input，config.restock 里也没配 base_token")
+    items = load_items(cfg, source, final=args.final)
+    if args.final:
+        if args.brand:
+            brands = {b.strip() for b in args.brand.split(",") if b.strip()}
+            items = [it for it in items if it.get("brand") in brands]
+        rows, problems = archive_lines(cfg, args, items)
+    else:
+        rows, problems = shipment_lines(cfg, args, items)
     terms = collections.defaultdict(list)
     for row in rows:
         if row["mode"] == "寄售" and "deposit_terms" in row:
             terms[row["brand"]].append(row["deposit_terms"])
-    rows, problems["duplicate"] = deduplicate(rows)
-    problems["unconfirmed_qty"] = list(dict.fromkeys(pending))
+    if not args.final:
+        rows, problems["duplicate"] = deduplicate(rows)
     groups = plan_groups(rows)
     deposits = {}
     for brand, mode in groups:
@@ -1565,6 +1767,7 @@ def main(argv=None):
     p_build.add_argument("--brand", help="只做这些品牌（逗号分隔）")
     p_build.add_argument("--mode", choices=MODES, help="只做某一合作模式")
     p_build.add_argument("--min-qty", type=int, default=1, help="小于这个数量的行跳过（默认 1）")
+    p_build.add_argument("--final", action="store_true", help="按用户已确认的本批数量、价格和模式归档")
     p_build.add_argument("--confirmed-quantity", action="store_true", help="没有实发字段时，显式确认输入中的数量是已核实的实发数量")
     p_build.add_argument("--prefix", help="文件名前缀（默认 config.filename_prefix）")
     p_build.add_argument("--skip-unmatched", action="store_true", help="对不上的品先跳过（默认报错退出）")
@@ -1583,6 +1786,8 @@ def main(argv=None):
     plan.add_argument("--base", help="历史进货单所属 Base；无 --input 时可提供本次需求子表链接")
     plan.add_argument("--table-id", help="本次飞书需求子表 ID")
     plan.add_argument("--view-id", help="本次飞书需求视图 ID")
+    plan.add_argument("--allow-missing-price", action="store_true",
+                      help="用户已同意本批列出的无历史进价商品留空，保留商品与件数")
     plan.add_argument("--dry-run", action="store_true", help="回读审核后输出文字明细")
     plan.add_argument("--outdir", "-o", help="审核通过后输出批次目录的位置")
 
@@ -1615,7 +1820,7 @@ def main(argv=None):
     elif args.cmd == "build":
         try:
             cmd_build(cfg, args)
-        except (ValueError, InvalidOperation) as exc:
+        except (OSError, RuntimeError, ValueError, InvalidOperation) as exc:
             die(str(exc), 2)
     elif args.cmd == "render":
         cmd_render(cfg, args)

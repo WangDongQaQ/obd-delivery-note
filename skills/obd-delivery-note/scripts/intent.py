@@ -55,6 +55,7 @@ def numeric(value, kind):
     return n
 
 
+NEW_KEYS = ("新品", "是否新品", "is_new")
 UNIT_KEYS = ("进货价", "进货价（元）", "采购单价", "unit")
 NAME_KEYS = ("商品名称", "商品名", "产品名", "品名", "商品", "名称", "name")
 VARIANT_KEYS = {
@@ -82,6 +83,11 @@ def numeric_alias(row, keys, kind):
 
 def text_alias(row, keys):
     return aliases(row, keys, lambda value: str(value).strip())
+
+
+def marked_new(row):
+    return any(str(field(row, key)).strip().casefold() in ("true", "1", "是", "新品", "是新品", "yes")
+               for key in NEW_KEYS)
 
 
 def variants(row):
@@ -152,8 +158,10 @@ def input_identity(row):
     if not brand and name and " · " in name:
         brand = name.split(" · ", 1)[0]
     mode = text_alias(row, ("合作方式", "合作模式", "mode"))
-    if not name or not brand or mode not in ("采购", "寄售"):
-        raise ValueError("需要明确商品名称、品牌和合作模式")
+    if not name or not brand:
+        raise ValueError("缺少商品名称或品牌")
+    if mode not in ("采购", "寄售"):
+        raise ValueError(f"请确认本次合作模式（采购或寄售），输入为{mode or '空'}")
     details = "，".join(f"{key}={value}" for key, value in variants(row).items())
     return brand, mode, f"{name}（{details}）" if details else name
 
@@ -220,34 +228,54 @@ def latest_field(matches, key, kind):
     return values.pop(), day, sorted({r["record_id"] for r, _ in records})
 
 
-def prepare(row, index, table):
+def prepare(row, index, table, *, allow_missing_price=False):
     brand, mode, name = input_identity(row)
     base_name = text_alias(row, NAME_KEYS)
     names = product_names(base_name, [brand])
     dims = variants(row)
+    new = marked_new(row)
     matches = []
-    for record, history_names in index.get((normalized(brand), mode), []):
+    missing_specs = set()
+    possible_variants = set()
+    candidates = [] if new else index.get((normalized(brand), mode), [])
+    for record, history_names in candidates:
         if brand_id(row) and brand_id(row) != brand_id(record):
             continue
-        if same_item(names, dims, history_names, variants(record)):
+        old_dims = variants(record)
+        if same_item(names, dims, history_names, old_dims):
             matches.append(record)
+        elif names & history_names and not any(normalized(dims[k]) != normalized(old_dims[k])
+                                               for k in dims.keys() & old_dims.keys()):
+            missing_specs.update(old_dims.keys() - dims.keys())
+        elif not dims and any(full.startswith(short) and full[len(short):][:1] in ("-", " ", "（", "(", "/", "【")
+                              for short in names for full in history_names):
+            possible_variants.add(field(record, "SKU-品名") or field(record, "原单品名"))
     if len({brand_id(r) for r in matches if brand_id(r)}) > 1:
         raise ValueError("同名商品涉及多个品牌档案，请核实品牌")
     src = "本次输入"
     unit = numeric_alias(row, UNIT_KEYS, "金额")
     if unit is None:
         unit, day, ids = latest_field(matches, "进货价", "金额")
+        if not matches and len(possible_variants) > 1:
+            raise ValueError("历史记录有多个可能的款式，进货价缺失；请核实具体商品：" + "、".join(sorted(possible_variants)))
+        if missing_specs:
+            raise ValueError(f"历史记录另有规格，无法确认对应款式的进货价；请核实{'、'.join(sorted(missing_specs))}（该款进货价缺失）")
         if unit is None:
-            raise ValueError("历史进货价缺失，无法确定进货价，请提供本次单价")
-        if unit == 0:
-            raise ValueError(f"{day} 历史进价为零，请确认是否赠品，并在本次输入明确填写进货价")
-        chosen = {r["record_id"]: r.get("收货确认") for r in matches if r["record_id"] in ids}
-        sources = []
-        for rid in ids:
-            received = chosen[rid]
-            status = "已确认收货" if received is True else "未勾选收货确认" if received is False else "收货状态未知"
-            sources.append(f"{rid}（{status}）")
-        src = f"{day} / {table} / {', '.join(sources)}"
+            src = "本次标注新品，未提供进货价" if new else f"历史进货价缺失（{table}）"
+            if not allow_missing_price:
+                raise ValueError(f"{src}，请提供本次单价或确认留空")
+        else:
+            if unit == 0:
+                raise ValueError(f"{day} 历史进价为零，请确认是否赠品，并在本次输入明确填写进货价")
+            chosen = {r["record_id"]: r.get("收货确认") for r in matches if r["record_id"] in ids}
+            sources = []
+            for rid in ids:
+                received = chosen[rid]
+                status = "已确认收货" if received is True else "未勾选收货确认" if received is False else "收货状态未知"
+                sources.append(f"{rid}（{status}）")
+            src = f"{day} / {table} / {', '.join(sources)}"
+    if new and unit is not None:
+        src += "；本次标注新品"
     retail = numeric_alias(row, ("建议零售价", "建议零售价（元）"), "金额")
     share = numeric_alias(row, ("我方分成", "寄售分成", "寄售分成（obd方百分比）"), "分成")
     if retail is None:
@@ -271,7 +299,7 @@ QTY_KEYS = ("需求补货量", "计划数量", "数量", "qty")
 def text_rows(text, source):
     rows, context, item = [], {}, None
     pending = None
-    attributes = {*QTY_KEYS, *UNIT_KEYS, "建议零售价", "建议零售价（元）", "我方分成",
+    attributes = {*QTY_KEYS, *UNIT_KEYS, *NEW_KEYS, "建议零售价", "建议零售价（元）", "我方分成",
                   "寄售分成", "寄售分成（obd方百分比）"}
     for keys in VARIANT_KEYS.values():
         attributes.update(keys)
@@ -399,6 +427,18 @@ def local_rows(path):
     return [SourceRow(row, f"{path.name} 第 {i} 项") for i, row in enumerate(items, 1)]
 
 
+def order_totals(lines):
+    quantity = sum(line[4] for line in lines)
+    amounts = [line[5] for line in lines if line[5] is not None]
+    missing = len(lines) - len(amounts)
+    if not missing:
+        return quantity, sum(amounts), None
+    note = f"{missing} 行未定价，整单预计金额留空"
+    if amounts:
+        note += f"；已知金额小计 {sum(amounts):,.2f} 元"
+    return quantity, None, note
+
+
 def write_sheet(path, brand, mode, lines):
     wb = Workbook()
     ws = wb.active
@@ -409,7 +449,8 @@ def write_sheet(path, brand, mode, lines):
         ws.append(cells)
         for col, fmt in enumerate((MONEY, MONEY, RATE, COUNT, MONEY), 2):
             ws.cell(ws.max_row, col).number_format = fmt
-    ws.append(["合计", None, None, None, sum(r[4] for r in lines), sum(r[5] for r in lines)])
+    quantity, amount, note = order_totals(lines)
+    ws.append(["合计", None, None, None, quantity, amount, note])
     ws.cell(ws.max_row, 5).number_format = COUNT
     ws.cell(ws.max_row, 6).number_format = MONEY
     ws.freeze_panes = "B3"
@@ -443,10 +484,15 @@ def audit_sheet(path, brand, mode, lines):
                 elif c.value != val:
                     raise ValueError(f"{path.name} {c.coordinate} 商品明细不符")
             actual[(brand, mode, cells[0].value, int(cells[4].value), cells[7].value)] += 1
-        for col, fmt in ((4, COUNT), (5, MONEY)):
+        quantity, amount, note = order_totals(lines)
+        for col, expected, fmt in ((4, quantity, COUNT), (5, amount, MONEY)):
             c = rows[-1][col]
-            if c.data_type != "n" or c.number_format != fmt or Decimal(str(c.value)) != sum(r[col] for r in lines):
+            if c.number_format != fmt or (c.value is None) != (expected is None):
                 raise ValueError(f"{path.name} 合计不符")
+            if expected is not None and (c.data_type != "n" or Decimal(str(c.value)) != expected):
+                raise ValueError(f"{path.name} 合计不符")
+        if rows[-1][6].value != note:
+            raise ValueError(f"{path.name} 未定价合计说明不符")
         return actual
     finally:
         wb.close()
@@ -510,25 +556,55 @@ def run(cfg, args, pull, sanitize):
         except (ValueError, InvalidOperation) as e:
             label = next((row[k] for k in NAME_KEYS if row.get(k)), "")
             issues.append(f"{location} {label}：{e}")
-    need_history = any(price is None for _, _, _, price in selected)
-    history = fetch(history_table) if need_history else []
-    brand_names = {}
-    if any(brand_id(r) for r in history):
-        for record in fetch(settings.get("brand_table_id") or BRAND_TABLE):
-            if record.get("品牌名称"):
-                brand_names[record["record_id"]] = record["品牌名称"]
-    index = history_index(history, brand_names)
+    need_history = any(price is None and not marked_new(row) for _, row, _, price in selected)
+    index = {}
+    history_error = None
+    if need_history:
+        if not base:
+            history_error = "未配置历史进货单所属 Base"
+        else:
+            try:
+                history = fetch(history_table)
+                brand_names = {}
+                if any(brand_id(r) for r in history):
+                    for record in fetch(settings.get("brand_table_id") or BRAND_TABLE):
+                        if record.get("品牌名称"):
+                            brand_names[record["record_id"]] = record["品牌名称"]
+            except (OSError, RuntimeError) as exc:
+                history_error = str(exc)
+            else:
+                index = history_index(history, brand_names)
     groups = defaultdict(list)
+    unpriced = []
+    priced_new = []
     for location, row, qty, explicit_price in selected:
         try:
-            brand, mode, name, retail, unit, share, src = prepare(row, index, history_table)
+            brand, mode, name, retail, unit, share, src = prepare(row, index, history_table, allow_missing_price=True)
             if explicit_price is not None and explicit_price != unit:
                 raise ValueError("生成单价与本次输入不符")
-            groups[brand, mode].append((name, retail, unit, share, qty, unit * qty, src, location))
+            if unit is None:
+                if history_error and not marked_new(row):
+                    src = f"历史价未能核实（{history_table}）"
+                unpriced.append(f"{location} {brand} · {name}（{mode}）：{src}")
+                src += "；已确认留空"
+            elif marked_new(row):
+                priced_new.append(f"{brand} · {name}（{mode}，进货价 {unit:.2f} 元）")
+            amount = unit * qty if unit is not None else None
+            groups[brand, mode].append((name, retail, unit, share, qty, amount, src, location))
         except (ValueError, InvalidOperation) as e:
             label = next((row[k] for k in NAME_KEYS if row.get(k)), "")
             issues.append(f"{location} {label}：{e}")
     print(f"输入 {len(inputs)} 行，正需求 {len(selected)} 行，排除 {dict(omitted)}")
+    if priced_new:
+        print("本次有明确价格的新品：" + "、".join(priced_new))
+    if unpriced:
+        listing = "\n".join(unpriced)
+        if history_error:
+            listing = f"历史进货单查询未完成：{history_error}\n{listing}"
+        if not getattr(args, "allow_missing_price", False):
+            issues.append(f"{listing}\n这些商品可以补充本次单价，也可以确认本次留空。")
+        else:
+            print("本次确认留空的进货价：\n" + listing)
     if issues:
         raise ValueError("待核实，整批暂缓输出：\n" + "\n".join(issues))
     if not selected:
@@ -554,8 +630,14 @@ def run(cfg, args, pull, sanitize):
                 for name, retail, unit, share, qty, amount, source, location in lines:
                     price = f"{retail:.2f}" if retail is not None else "—"
                     rate = f"{share:.2%}" if share is not None else "—"
-                    print(f"{name} | {price} | {unit:.2f} | {rate} | {qty} | {amount:.2f} | {source} | {location}")
+                    unit_text = f"{unit:.2f}" if unit is not None else "—"
+                    amount_text = f"{amount:.2f}" if amount is not None else "—"
+                    print(f"{name} | {price} | {unit_text} | {rate} | {qty} | {amount_text} | {source} | {location}")
             destination = "文字预览"
         else:
             batch.rename(destination)
+    for (brand, mode), lines in groups.items():
+        qty, total, note = order_totals(lines)
+        amount_text = note if note else f"预计金额 {total:,.2f} 元"
+        print(f"{brand} · {mode}：{len({r[0] for r in lines})} 款，{qty} 件，{amount_text}")
     print(f"审核通过：{len({k[0] for k in groups})} 个品牌，{len(groups)} 张单，{len(selected)} 行，{sum(q for _, _, q, _ in selected)} 件。\n{destination}")

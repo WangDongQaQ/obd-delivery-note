@@ -12,13 +12,12 @@ from pathlib import Path
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-PLAN_TABLE = "tblNdHnIWu74mEIz"
 BRAND_TABLE = "tblyKL6HgmII6k28"
 PRICE_TABLE = "tbl2PpDcX1fQSIY6"
 MONEY = '#,##0.00" 元"'
 RATE = '0.00%'
 COUNT = '#,##0" 件"'
-HEAD = ("商品名称", "建议零售价", "进货价", "我方分成", "需求补货量", "预计金额", "进货价来源")
+HEAD = ("商品名称", "建议零售价", "进货价", "我方分成", "需求补货量", "预计金额", "进货价来源", "输入来源")
 
 
 def field(row, *keys):
@@ -56,16 +55,46 @@ def numeric(value, kind):
     return n
 
 
-def identity(brand, name):
-    # Keep variant punctuation and colour names; allow an explicit brand prefix.
-    brand, name = str(brand).strip(), str(name).strip()
-    if " · " in name:
-        prefix, name = name.split(" · ", 1)
-        if prefix.casefold() != brand.casefold():
-            raise ValueError(f"品名前缀 {prefix} 与品牌 {brand} 不一致")
-    if name.casefold().startswith(brand.casefold() + " "):
-        name = name[len(brand):].strip()
-    return (brand.casefold(), " ".join(name.split()).casefold())
+UNIT_KEYS = ("进货价", "进货价（元）", "采购单价", "unit")
+NAME_KEYS = ("商品名称", "商品名", "产品名", "品名", "商品", "名称", "name")
+VARIANT_KEYS = {
+    "颜色": ("颜色", "color"), "色号": ("色号",), "规格": ("规格", "商品规格", "spec"),
+    "型号": ("型号", "model"), "尺码": ("尺码", "size"), "尺寸": ("尺寸",),
+    "条码": ("条码", "商品条码", "barcode"),
+    "商品编码": ("商品编码", "原单商品编码", "SKU编码", "sku_code"),
+}
+
+
+def aliases(row, keys, convert):
+    found = {}
+    for key in keys:
+        value = field(row, key)
+        if value is not None:
+            found[key] = convert(value)
+    if len(set(found.values())) > 1:
+        raise ValueError("字段冲突：" + "，".join(f"{key}={value}" for key, value in found.items()))
+    return next(iter(found.values()), None)
+
+
+def numeric_alias(row, keys, kind):
+    return aliases(row, keys, lambda value: numeric(value, kind))
+
+
+def text_alias(row, keys):
+    return aliases(row, keys, lambda value: str(value).strip())
+
+
+def variants(row):
+    result = {}
+    for label, keys in VARIANT_KEYS.items():
+        value = text_alias(row, keys)
+        if value:
+            result[label] = value
+    return result
+
+
+def normalized(text):
+    return " ".join(text.split()).casefold()
 
 
 def brand_id(row):
@@ -75,35 +104,99 @@ def brand_id(row):
     return None
 
 
+def text_brand(row):
+    names = ["品牌（检索）", "brand"]
+    value = row.get("品牌")
+    if isinstance(value, str) or isinstance(value, list) and all(isinstance(x, str) for x in value):
+        names.append("品牌")
+    return text_alias(row, names)
+
+
+def product_names(raw, brand_labels):
+    """An exact SKU can be recorded with or without its verified brand prefix."""
+    name = normalized(raw)
+    names = {name}
+    for label in brand_labels:
+        for sep in (" · ", " "):
+            prefix = normalized(label) + sep
+            if name.startswith(prefix):
+                stripped = name[len(prefix):]
+                if stripped and not stripped.startswith("· "):
+                    names.add(stripped)
+    return names
+
+
 def history_index(records, brand_names):
     index = defaultdict(list)
     for row in records:
-        sku = str(row.get("SKU-品名") or "")
-        prefix, sep, series = sku.partition(" · ")
-        if not sep:
+        sku = field(row, "SKU-品名") or field(row, "原单品名")
+        if not sku:
             continue
+        prefix, separator, _ = sku.partition(" · ")
+        brand = brand_names.get(brand_id(row)) or text_brand(row)
+        labels = {brand} if brand else set()
+        if separator:
+            labels.add(prefix)
         mode = field(row, "合作模式")
-        brand = brand_names.get(brand_id(row)) or prefix
-        keys = {(*identity(prefix, sku), mode), (brand.casefold(), sku.casefold(), mode),
-                (brand.casefold(), identity(prefix, sku)[1], mode)}
-        for key in keys:
-            index[key].append(row)
+        names = product_names(sku, labels)
+        # The SKU prefix is usable in product names. The archive identifies the brand.
+        owner = brand or (prefix if separator else None)
+        if owner:
+            index[normalized(owner), mode].append((row, names))
     return index
 
 
 def input_identity(row):
-    name = field(row, "商品名称", "产品名", "品名", "name")
-    brand = field(row, "品牌（检索）", "brand")
-    if not brand and isinstance(row.get("品牌"), (str, list)):
-        value = row["品牌"]
-        if isinstance(value, str) or all(isinstance(i, str) for i in value):
-            brand = field(row, "品牌")
+    name = text_alias(row, NAME_KEYS)
+    brand = text_brand(row)
     if not brand and name and " · " in name:
         brand = name.split(" · ", 1)[0]
-    mode = field(row, "合作方式", "合作模式", "mode")
-    if not isinstance(name, str) or not name.strip() or not brand or mode not in ("采购", "寄售"):
+    mode = text_alias(row, ("合作方式", "合作模式", "mode"))
+    if not name or not brand or mode not in ("采购", "寄售"):
         raise ValueError("需要明确商品名称、品牌和合作模式")
-    return str(brand).strip(), mode, name.strip()
+    details = "，".join(f"{key}={value}" for key, value in variants(row).items())
+    return brand, mode, f"{name}（{details}）" if details else name
+
+
+def variant_name_matches(short, full, extra):
+    """Allow explicit variant columns to match whole suffixes in the other SKU."""
+    if not full.startswith(short):
+        return False
+    separators = " -_/·|（）()【】[]"
+    if full == short:
+        tokens = re.split(r"[\s\-_/·|（）()【】\[\]]+", full)
+        return all(value in tokens for value in extra)
+    tail = full[len(short):]
+    if tail[0] not in separators:
+        return False
+    pending = sorted(extra, key=len, reverse=True)
+    while pending:
+        tail = tail.lstrip(separators)
+        for i, value in enumerate(pending):
+            if tail.startswith(value) and (len(tail) == len(value) or tail[len(value)] in separators):
+                tail = tail[len(value):]
+                pending.pop(i)
+                break
+        else:
+            return False
+    return not tail.strip(separators)
+
+
+def same_item(left_names, left, right_names, right):
+    if any(normalized(left[k]) != normalized(right[k]) for k in left.keys() & right.keys()):
+        return False
+    if left.keys() == right.keys():
+        return bool(left_names & right_names)
+    if not left.keys() >= right.keys():
+        if not right.keys() >= left.keys():
+            return False
+        left_names, right_names, left, right = right_names, left_names, right, left
+    extra_keys = left.keys() - right.keys()
+    # A barcode or item code is an identifier, not a descriptive name suffix.
+    if extra_keys & {"条码", "商品编码"}:
+        return False
+    extra = [normalized(left[k]) for k in extra_keys]
+    return any(variant_name_matches(short, full, extra) for short in left_names for full in right_names)
 
 
 def latest_field(matches, key, kind):
@@ -129,22 +222,34 @@ def latest_field(matches, key, kind):
 
 def prepare(row, index, table):
     brand, mode, name = input_identity(row)
-    matches = index.get((brand.casefold(), name.casefold(), mode), [])
-    if not matches:
-        matches = index.get((*identity(brand, name), mode), [])
-    if brand_id(row):
-        matches = [r for r in matches if brand_id(r) == brand_id(row)]
+    base_name = text_alias(row, NAME_KEYS)
+    names = product_names(base_name, [brand])
+    dims = variants(row)
+    matches = []
+    for record, history_names in index.get((normalized(brand), mode), []):
+        if brand_id(row) and brand_id(row) != brand_id(record):
+            continue
+        if same_item(names, dims, history_names, variants(record)):
+            matches.append(record)
+    if len({brand_id(r) for r in matches if brand_id(r)}) > 1:
+        raise ValueError("同名商品涉及多个品牌档案，请核实品牌")
     src = "本次输入"
-    unit = numeric(field(row, "进货价", "进货价（元）", "采购单价", "unit"), "金额")
+    unit = numeric_alias(row, UNIT_KEYS, "金额")
     if unit is None:
         unit, day, ids = latest_field(matches, "进货价", "金额")
         if unit is None:
             raise ValueError("历史进货价缺失，无法确定进货价，请提供本次单价")
         if unit == 0:
             raise ValueError(f"{day} 历史进价为零，请确认是否赠品，并在本次输入明确填写进货价")
-        src = f"{day} / {table} / {', '.join(ids)}"
-    retail = numeric(field(row, "建议零售价", "建议零售价（元）"), "金额")
-    share = numeric(field(row, "我方分成", "寄售分成", "寄售分成（obd方百分比）"), "分成")
+        chosen = {r["record_id"]: r.get("收货确认") for r in matches if r["record_id"] in ids}
+        sources = []
+        for rid in ids:
+            received = chosen[rid]
+            status = "已确认收货" if received is True else "未勾选收货确认" if received is False else "收货状态未知"
+            sources.append(f"{rid}（{status}）")
+        src = f"{day} / {table} / {', '.join(sources)}"
+    retail = numeric_alias(row, ("建议零售价", "建议零售价（元）"), "金额")
+    share = numeric_alias(row, ("我方分成", "寄售分成", "寄售分成（obd方百分比）"), "分成")
     if retail is None:
         retail, _, _ = latest_field(matches, "建议零售价", "金额")
     if share is None and mode == "寄售":
@@ -152,54 +257,146 @@ def prepare(row, index, table):
     return str(brand).strip(), mode, name.strip(), retail, unit, share, src
 
 
+class SourceRow(dict):
+    def __init__(self, fields, location):
+        if not isinstance(fields, dict):
+            raise ValueError(f"{location}：需要一行商品对象")
+        super().__init__(fields)
+        self.location = location
+
+
+QTY_KEYS = ("需求补货量", "计划数量", "数量", "qty")
+
+
+def text_rows(text, source):
+    rows, context, item = [], {}, None
+    pending = None
+    attributes = {*QTY_KEYS, *UNIT_KEYS, "建议零售价", "建议零售价（元）", "我方分成",
+                  "寄售分成", "寄售分成（obd方百分比）"}
+    for keys in VARIANT_KEYS.values():
+        attributes.update(keys)
+    # Blank placeholders occur in the supplier's printed form.
+    placeholders = {"寄售日期", "采购日期", "商品图", "备注", "其他一次性费用", "小计（件）"}
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        location = f"{source} 第 {line_no} 行"
+        parts = re.split("[:：]", line, maxsplit=1)
+        if len(parts) != 2:
+            raise ValueError(f"{location} 无法识别：{line}")
+        key, value = (p.strip() for p in parts)
+        if key in ("品牌", "合作模式", "合作方式"):
+            if item is not None:
+                rows.append(item)
+                item = None
+            if not value:
+                raise ValueError(f"{location} 缺少{key}")
+            if key == "品牌":
+                if pending is not None:
+                    raise ValueError(f"{pending} 所在的分组没有商品")
+                context = {"品牌": value}
+            else:
+                if pending is not None and "合作模式" in context and context["合作模式"] != value:
+                    raise ValueError(f"{location} 分组合作模式冲突")
+                context["合作模式"] = value
+            pending = pending or location
+        elif key in NAME_KEYS:
+            if not value:
+                raise ValueError(f"{location} 商品名称为空")
+            if item is not None:
+                rows.append(item)
+            item = SourceRow({**context, "商品名称": value}, location)
+            pending = None
+        elif key in attributes:
+            if item is None:
+                raise ValueError(f"{location} {key}没有对应商品")
+            if key in item and item[key] != value:
+                raise ValueError(f"{location} 同一商品出现冲突字段：{key}")
+            item[key] = value
+        elif key not in placeholders or value:
+            raise ValueError(f"{location} 未识别或不支持的输入字段：{key}")
+    if pending is not None:
+        raise ValueError(f"{pending} 所在的分组没有商品")
+    if item is not None:
+        rows.append(item)
+    return rows
+
+
+def check_headers(cells, source):
+    names = [str(c).strip() if c is not None else "" for c in cells]
+    repeated = [key for key, count in Counter(names).items() if key and count > 1]
+    if repeated:
+        raise ValueError(f"{source} 重复表头：{', '.join(repeated)}")
+    return names
+
+
+def table_row(header, values, location):
+    fields = {}
+    for i, value in enumerate(values):
+        key = header[i] if i < len(header) else None
+        if key:
+            fields[key] = value
+        elif value not in (None, ""):
+            raise ValueError(f"{location} 第 {i + 1} 列有值但没有表头")
+    return SourceRow(fields, location)
+
+
+def unique_json_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"JSON 字段重复：{key}")
+        result[key] = value
+    return result
+
+
 def local_rows(path):
-    if path == "-" or Path(path).suffix.lower() == ".txt":
-        text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8-sig")
-        rows, context, item = [], {}, {}
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            parts = re.split("[:：]", line, maxsplit=1)
-            if len(parts) != 2:
-                raise ValueError(f"无法识别输入行：{line}")
-            key, value = (p.strip() for p in parts)
-            if key in ("品牌", "合作模式", "合作方式"):
-                if item:
-                    rows.append(item)
-                    item = {}
-                if key == "品牌":
-                    context = {}
-                context[key] = value
-            elif key in ("产品名", "商品名称", "品名"):
-                if item:
-                    rows.append(item)
-                item = {**context, "商品名称": value}
-            elif item and value:
-                if key in item and item[key] != value:
-                    raise ValueError(f"同一商品出现冲突字段：{key}")
-                item[key] = value
-        return rows + ([item] if item else [])
+    if path == "-":
+        return text_rows(sys.stdin.read(), "标准输入")
     path = Path(path)
-    if path.suffix.lower() == ".csv":
+    suffix = path.suffix.lower()
+    if suffix == ".txt":
+        return text_rows(path.read_text(encoding="utf-8-sig"), path.name)
+    if suffix == ".csv":
+        rows = []
         with path.open(encoding="utf-8-sig", newline="") as fh:
-            return list(csv.DictReader(fh))
-    if path.suffix.lower() == ".xlsx":
+            reader = csv.reader(fh)
+            header = check_headers(next(reader, ()), path.name)
+            for values in reader:
+                if any(v != "" for v in values):
+                    rows.append(table_row(header, values, f"{path.name} 第 {reader.line_num} 行"))
+        return rows
+    if suffix == ".xlsx":
         wb = load_workbook(path, read_only=True, data_only=False)
         rows = []
         try:
             for sheet in wb:
+                source = f"{path.name} / {sheet.title}"
                 values = iter(sheet.values)
-                header = next(values, ())
-                for cells in values:
-                    if any(v is not None for v in cells):
-                        rows.append(dict(zip(header, cells)))
+                header = check_headers(next(values, ()), source)
+                for i, cells in enumerate(values, 2):
+                    if any(v not in (None, "") for v in cells):
+                        rows.append(table_row(header, cells, f"{source} 第 {i} 行"))
         finally:
             wb.close()
         return rows
-    if path.suffix.lower() in (".jsonl", ".ndjson"):
-        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    return data["items"] if isinstance(data, dict) else data
+    text = path.read_text(encoding="utf-8-sig")
+    if suffix in (".jsonl", ".ndjson"):
+        rows = []
+        for i, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                location = f"{path.name} 第 {i} 行"
+                try:
+                    fields = json.loads(line, object_pairs_hook=unique_json_fields)
+                except ValueError as e:
+                    raise ValueError(f"{location}：{e}") from e
+                rows.append(SourceRow(fields, location))
+        return rows
+    data = json.loads(text, object_pairs_hook=unique_json_fields)
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError(f"{path.name} 需要商品数组或带有 items 数组的对象")
+    return [SourceRow(row, f"{path.name} 第 {i} 项") for i, row in enumerate(items, 1)]
 
 
 def write_sheet(path, brand, mode, lines):
@@ -216,13 +413,13 @@ def write_sheet(path, brand, mode, lines):
     ws.cell(ws.max_row, 5).number_format = COUNT
     ws.cell(ws.max_row, 6).number_format = MONEY
     ws.freeze_panes = "B3"
-    for col, width in zip("ABCDEFG", (46, 17, 17, 15, 17, 18, 50)):
+    for col, width in zip("ABCDEFGH", (46, 17, 17, 15, 17, 18, 50, 40)):
         ws.column_dimensions[col].width = width
     for cell in ws[2]:
         cell.fill = PatternFill("solid", fgColor="254B46")
         cell.font = Font(color="FFFFFF", bold=True)
     for row in range(3, ws.max_row):
-        ws.cell(row, 1).data_type = ws.cell(row, 7).data_type = "s"
+        ws.cell(row, 1).data_type = ws.cell(row, 7).data_type = ws.cell(row, 8).data_type = "s"
         ws.cell(row, 7).alignment = Alignment(wrap_text=True, vertical="center")
     ws["B1"].data_type = "s"
     wb.save(path)
@@ -239,13 +436,13 @@ def audit_sheet(path, brand, mode, lines):
             raise ValueError(f"{path.name} 品牌、合作模式、表头或行数不符")
         actual = Counter()
         for cells, expected in zip(rows[2:-1], lines):
-            for c, val, fmt in zip(cells, expected, (None, MONEY, MONEY, RATE, COUNT, MONEY, None)):
+            for c, val, fmt in zip(cells, expected, (None, MONEY, MONEY, RATE, COUNT, MONEY, None, None)):
                 if fmt and val is not None:
                     if c.data_type != "n" or c.number_format != fmt or Decimal(str(c.value)) != val:
                         raise ValueError(f"{path.name} {c.coordinate} 金额、数量或格式不符")
                 elif c.value != val:
                     raise ValueError(f"{path.name} {c.coordinate} 商品明细不符")
-            actual[(brand, mode, cells[0].value, int(cells[4].value))] += 1
+            actual[(brand, mode, cells[0].value, int(cells[4].value), cells[7].value)] += 1
         for col, fmt in ((4, COUNT), (5, MONEY)):
             c = rows[-1][col]
             if c.data_type != "n" or c.number_format != fmt or Decimal(str(c.value)) != sum(r[col] for r in lines):
@@ -259,37 +456,61 @@ def run(cfg, args, pull, sanitize):
     settings = cfg.get("intent") or {}
     base = args.base or settings.get("base_token")
     history_table = settings.get("history_table_id") or PRICE_TABLE
-    plan_table = settings.get("plan_table_id") or PLAN_TABLE
+    plan_table = getattr(args, "table_id", None)
+    plan_view = getattr(args, "view_id", None)
     def fetch(table):
         if not base:
-            raise ValueError("请指定 --base <货盘管理的 Base token> 或本机配置 intent.base_token")
+            raise ValueError("查历史进价需要指定 --base 或本机配置 intent.base_token")
         return pull(cfg, base, table)
-    inputs = local_rows(args.input) if args.input else fetch(plan_table)
+    if args.input:
+        inputs = local_rows(args.input)
+    else:
+        if not plan_table:
+            raise ValueError("请提供本次补货明细，或指定本次需求的飞书子表链接（含 table）或 --table-id")
+        demand_base = getattr(args, "demand_base", None) or base
+        if not demand_base:
+            raise ValueError("请提供本次需求所属的飞书 Base")
+        print(f"本次需求表 {plan_table}" + (f"，视图 {plan_view}" if plan_view else "，读取整表"))
+        inputs = pull(cfg, demand_base, plan_table, plan_view) if plan_view else pull(cfg, demand_base, plan_table)
     if not isinstance(inputs, list):
         raise ValueError("输入需要商品行列表")
     selected, issues = [], []
     expected = Counter()
     omitted = Counter()
+    feishu_input = not args.input
+    if feishu_input and inputs and not any(isinstance(r, dict) and any(k in r for k in QTY_KEYS) for r in inputs):
+        raise ValueError("指定需求表没有需求数量字段，请核对本次表格和表头")
     for i, row in enumerate(inputs, 1):
+        if not isinstance(row, dict):
+            issues.append(f"第 {i} 行不是商品对象")
+            continue
+        if feishu_input:
+            ref = row.get("record_id") or f"第 {i} 行"
+            location = f"{plan_table} / {ref}"
+        else:
+            location = getattr(row, "location", f"第 {i} 行")
         try:
-            raw = next((row[k] for k in ("需求补货量", "计划数量", "数量", "qty") if k in row), None)
-            if raw in (None, "") and not args.input:
-                omitted["无需求"] += 1
-                continue
-            if raw == "退货":
+            amounts = [field(row, k) for k in QTY_KEYS]
+            provided = [v for v in amounts if v is not None]
+            if provided and all(v == "退货" for v in provided):
                 omitted["退货"] += 1
                 continue
-            qty = numeric(raw, "数量")
+            qty = numeric_alias(row, QTY_KEYS, "数量")
             if qty is None:
+                if feishu_input:
+                    omitted["无需求"] += 1
+                    continue
                 raise ValueError("缺需求数量")
-            if qty:
-                expected[(*input_identity(row), int(qty))] += 1
-                selected.append((i, row, int(qty)))
-            else:
+            if qty == 0:
                 omitted["零需求"] += 1
+                continue
+            explicit_price = numeric_alias(row, UNIT_KEYS, "金额")
+            expected[(*input_identity(row), int(qty), location)] += 1
+            selected.append((location, row, int(qty), explicit_price))
         except (ValueError, InvalidOperation) as e:
-            issues.append(f"第 {i} 行 {row.get('商品名称', '')}：{e}")
-    need_history = any(field(r, "进货价", "进货价（元）", "采购单价", "unit") is None for _, r, _ in selected)
+            label = next((row[k] for k in NAME_KEYS if row.get(k)), "")
+            issues.append(f"{location} {label}：{e}")
+    need_history = any(price is None for _, _, _, price in selected)
     history = fetch(history_table) if need_history else []
     brand_names = {}
     if any(brand_id(r) for r in history):
@@ -298,12 +519,15 @@ def run(cfg, args, pull, sanitize):
                 brand_names[record["record_id"]] = record["品牌名称"]
     index = history_index(history, brand_names)
     groups = defaultdict(list)
-    for i, row, qty in selected:
+    for location, row, qty, explicit_price in selected:
         try:
             brand, mode, name, retail, unit, share, src = prepare(row, index, history_table)
-            groups[brand, mode].append((name, retail, unit, share, qty, unit * qty, src))
+            if explicit_price is not None and explicit_price != unit:
+                raise ValueError("生成单价与本次输入不符")
+            groups[brand, mode].append((name, retail, unit, share, qty, unit * qty, src, location))
         except (ValueError, InvalidOperation) as e:
-            issues.append(f"第 {i} 行 {row.get('商品名称') or row.get('产品名') or row.get('name') or ''}：{e}")
+            label = next((row[k] for k in NAME_KEYS if row.get(k)), "")
+            issues.append(f"{location} {label}：{e}")
     print(f"输入 {len(inputs)} 行，正需求 {len(selected)} 行，排除 {dict(omitted)}")
     if issues:
         raise ValueError("待核实，整批暂缓输出：\n" + "\n".join(issues))
@@ -321,17 +545,17 @@ def run(cfg, args, pull, sanitize):
             write_sheet(path, brand, mode, lines)
             actual.update(audit_sheet(path, brand, mode, lines))
         if actual != expected or sum(expected.values()) != len(selected):
-            raise ValueError("全批输入与 Excel 回读的品牌、商品行或件数不一致")
+            raise ValueError("全批输入与 Excel 回读的来源行、品牌、商品或件数不一致")
         destination = out / ("意向补货单_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
         if args.dry_run:
             for (brand, mode), lines in groups.items():
                 print(f"\n{brand} · {mode}")
-                print("品名 | 建议零售价（元） | 进货价（元） | 我方分成 | 需求量（件） | 预计金额（元） | 进价来源")
-                for name, retail, unit, share, qty, amount, source in lines:
+                print("品名 | 建议零售价（元） | 进货价（元） | 我方分成 | 需求量（件） | 预计金额（元） | 进价来源 | 输入来源")
+                for name, retail, unit, share, qty, amount, source, location in lines:
                     price = f"{retail:.2f}" if retail is not None else "—"
                     rate = f"{share:.2%}" if share is not None else "—"
-                    print(f"{name} | {price} | {unit:.2f} | {rate} | {qty} | {amount:.2f} | {source}")
+                    print(f"{name} | {price} | {unit:.2f} | {rate} | {qty} | {amount:.2f} | {source} | {location}")
             destination = "文字预览"
         else:
             batch.rename(destination)
-    print(f"审核通过：{len({k[0] for k in groups})} 个品牌，{len(groups)} 张单，{len(selected)} 行，{sum(q for _, _, q in selected)} 件。\n{destination}")
+    print(f"审核通过：{len({k[0] for k in groups})} 个品牌，{len(groups)} 张单，{len(selected)} 行，{sum(q for _, _, q, _ in selected)} 件。\n{destination}")

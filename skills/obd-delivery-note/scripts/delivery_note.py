@@ -127,17 +127,6 @@ def first(value):
     return value
 
 
-def num(value):
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(str(value).replace(",", "").strip())
-    except ValueError:
-        return None
-
-
 def norm_name(text):
     """名称归一化：去空格、统一括号和分隔符，用于匹配。"""
     s = (text or "").strip()
@@ -202,6 +191,57 @@ def _lark_tmpdir():
     return tempfile.gettempdir()
 
 
+def plan_location(cfg, location):
+    """Resolve the Base while retaining the selected subtable and view."""
+    from urllib.parse import parse_qs, urlparse
+    if not location or "://" not in location:
+        return location, None, None
+    url = urlparse(location)
+    path = url.path.strip("/").split("/")
+    if len(path) != 2 or path[0] not in ("base", "wiki") or not path[1]:
+        raise ValueError("请提供飞书多维表格的 Base 链接或知识库链接")
+    query = parse_qs(url.query, keep_blank_values=True)
+    for key in ("table", "view"):
+        if key in query and (len(query[key]) != 1 or not query[key][0]):
+            raise ValueError(f"链接里的 {key} 参数为空或重复")
+    base = path[1]
+    if path[0] == "wiki":
+        node = run_lark(cfg, ["wiki", "+node-get", "--node-token", base, "--as", "user"])["data"]
+        if node.get("obj_type") != "bitable":
+            raise ValueError("知识库链接没有指向多维表格")
+        base = node["obj_token"]
+    return base, query.get("table", [None])[0], query.get("view", [None])[0]
+
+
+def resolve_plan_sources(cfg, args):
+    from intent import PRICE_TABLE
+    settings = cfg.get("intent") or {}
+    base, table, view = plan_location(cfg, args.base)
+    if args.input:
+        if view or (table and table != (settings.get("history_table_id") or PRICE_TABLE)):
+            raise ValueError("指定 --input 时，--base 仅用于历史查价，请用 Base 根链接或历史进货单的表链接")
+        if "://" not in args.input:
+            if args.table_id or args.view_id:
+                raise ValueError("本地明细与飞书需求子表或视图不能同时作为本次输入")
+            args.base = base or settings.get("base_token")
+            return
+        demand_base, table, view = plan_location(cfg, args.input)
+        history_base = base or settings.get("base_token") or demand_base
+        args.input = None
+    else:
+        demand_base = base or settings.get("base_token")
+        history_base = settings.get("base_token") or demand_base
+    for key, linked, given, prefix in (("table", table, args.table_id, "tbl"), ("view", view, args.view_id, "vew")):
+        if linked and given and linked != given:
+            raise ValueError(f"需求链接中的 {key} 与命令参数不一致")
+        if (linked or given) and not re.fullmatch(prefix + r"[A-Za-z0-9]+", linked or given):
+            raise ValueError(f"无效的飞书 {key} ID")
+    args.demand_base = demand_base
+    args.table_id = args.table_id or table
+    args.view_id = args.view_id or view
+    args.base = history_base
+
+
 def pull_base_records(cfg, base_token, table_id, view_id=None, out_path=None):
     """用 lark-cli 拉整表记录到 ndjson（先写文件再解析，数据不经过模型上下文）。"""
     fd, tmp = tempfile.mkstemp(suffix=".ndjson", dir=_lark_tmpdir())
@@ -217,6 +257,8 @@ def pull_base_records(cfg, base_token, table_id, view_id=None, out_path=None):
             manifest = run_lark(cfg, args + ["--offset", str(offset)])
             if manifest.get("table_id") != table_id or manifest.get("base_token") != base_token:
                 raise ValueError("飞书返回的表格 ID 与请求不一致")
+            if view_id and (manifest.get("query_context") or {}).get("record_scope") != "view_filtered_records":
+                raise ValueError("飞书未确认导出使用了指定视图")
             page = read_ndjson(tmp)
             if len(page) != manifest.get("records_count"):
                 raise ValueError("飞书导出的行数与清单不符")
@@ -708,6 +750,13 @@ def build_stock_index(rows):
     return by_key
 
 
+def stock_value(row, key, kind):
+    from intent import numeric
+    value = row.get(key)
+    parsed = numeric(value, kind) if value not in (None, "") else None
+    return float(parsed) if parsed is not None else None
+
+
 def pick_stock_row(rows, mode):
     """同款多批（寄售/采购可能混批）：优先挑该合作模式那批，再按进货时间取最新。"""
     candidates = [r for r in rows if not mode or first(r.get("合作方式")) == mode]
@@ -715,8 +764,17 @@ def pick_stock_row(rows, mode):
         die(f"{rows[0].get('货品|系列')} 没有对应合作模式的档案", 2)
     newest = max(str(row.get("进货时间") or "") for row in candidates)
     batch = [row for row in candidates if str(row.get("进货时间") or "") == newest]
-    keys = ("零售价（元）", "单位采购成本（元）", "采购折扣率", "门店分成率")
-    prices = {(first(row.get("合作方式")), *(num(row.get(k)) for k in keys)) for row in batch}
+    if len(batch) == 1:
+        return batch[0]
+    prices = set()
+    for row in batch:
+        row_mode = first(row.get("合作方式"))
+        retail = stock_value(row, "零售价（元）", "金额")
+        if row_mode == "采购":
+            prices.add((row_mode, retail, stock_value(row, "单位采购成本（元）", "金额")))
+        else:
+            prices.add((row_mode, retail, stock_value(row, "采购折扣率", "分成"),
+                        stock_value(row, "门店分成率", "分成")))
     if len(prices) > 1:
         die(f"{batch[0].get('货品|系列')} 同期有多个价格或合作条款，请核实", 2)
     return batch[0]
@@ -1163,23 +1221,18 @@ def enrich(items, stock_index, all_series, cfg):
         if mode not in MODES:
             mode = stock_mode if stock_mode in MODES else "寄售"
             warn(f"{item['name']} 没有合作模式，按 {mode} 处理")
-        from intent import numeric
-        def stock_value(key, kind):
-            value = row.get(key)
-            parsed = numeric(value, kind) if value not in (None, "") else None
-            return float(parsed) if parsed is not None else None
-        retail = stock_value("零售价（元）", "金额")
-        rate = stock_value("采购折扣率", "分成")
-        share = stock_value("门店分成率", "分成")
-        cost = stock_value("单位采购成本（元）", "金额") if mode == "采购" else None
+        retail = stock_value(row, "零售价（元）", "金额")
         if mode == "寄售":
+            rate = stock_value(row, "采购折扣率", "分成")
+            share = stock_value(row, "门店分成率", "分成")
             if share is None and rate is not None:
                 share = round(1 - rate, 4)
             unit = round(retail * (rate if rate is not None else 0.7), 2) if retail else None
         else:
-            if cost is None:
+            rate = share = None
+            unit = stock_value(row, "单位采购成本（元）", "金额")
+            if unit is None:
                 die(f"{item['name']} 缺少有效单位采购成本，请核实", 2)
-            unit = cost
         display_name = item["name"] if item["name"].startswith(brand) else f"{brand} · {strip_brand(series_display, brand)}"
         if retail is None or (mode == "寄售" and share is None):
             die(f"{display_name} 的零售价或寄售分成待核实", 2)
@@ -1526,8 +1579,10 @@ def main(argv=None):
     p_build.add_argument("--json-out", help="把完整结果写成 JSON")
 
     plan = sub.add_parser("plan", help="按需求数量生成意向补货单并回读审核")
-    plan.add_argument("--input", "-i", help="JSON/NDJSON/CSV/XLSX 或标签文本；省略则读配置的需求表")
-    plan.add_argument("--base", help="货盘管理 Base token")
+    plan.add_argument("--input", "-i", help="本次明细文件、标签文本、标准输入（-）或飞书需求子表链接")
+    plan.add_argument("--base", help="历史进货单所属 Base；无 --input 时可提供本次需求子表链接")
+    plan.add_argument("--table-id", help="本次飞书需求子表 ID")
+    plan.add_argument("--view-id", help="本次飞书需求视图 ID")
     plan.add_argument("--dry-run", action="store_true", help="回读审核后输出文字明细")
     plan.add_argument("--outdir", "-o", help="审核通过后输出批次目录的位置")
 
@@ -1553,18 +1608,7 @@ def main(argv=None):
     if args.cmd == "plan":
         from intent import run
         try:
-            if args.base and "://" in args.base:
-                from urllib.parse import urlparse
-                parts = urlparse(args.base).path.strip("/").split("/")
-                if len(parts) != 2 or parts[0] not in ("base", "wiki"):
-                    die("--base 需要 Base token、Base 链接或知识库多维表格链接", 2)
-                if parts[0] == "wiki":
-                    node = run_lark(cfg, ["wiki", "+node-get", "--node-token", parts[1], "--as", "user"])["data"]
-                    if node.get("obj_type") != "bitable":
-                        die("知识库链接没有指向多维表格", 2)
-                    args.base = node["obj_token"]
-                else:
-                    args.base = parts[1]
+            resolve_plan_sources(cfg, args)
             run(cfg, args, pull_base_records, sanitize)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, InvalidOperation) as exc:
             die(str(exc), 2)

@@ -23,20 +23,20 @@ class IntentTest(unittest.TestCase):
         self.rows = [{"品牌": "甲", "产品名": "蓝色", "数量": 3, "合作模式": "采购"},
                      {"品牌": "乙", "产品名": "蓝色", "数量": 2, "合作模式": "寄售",
                       "进货价": "0.75", "我方分成": "30.50%"}]
-        self.args = SimpleNamespace(dry_run=False, input=None, base="test", outdir=self.root / "out")
+        self.args = SimpleNamespace(dry_run=False, input=None, base="test", table_id="tblFixture", outdir=self.root / "out")
 
     def generate(self):
         calls = []
         def fetch(cfg, base, table):
             self.assertEqual(base, "test")
             calls.append(table)
-            return self.rows if table == intent.PLAN_TABLE else self.history
+            return self.rows if table == "tblFixture" else self.history
         with contextlib.redirect_stdout(io.StringIO()):
             intent.run({}, self.args, fetch, str)
         return calls
 
     def test_lookup_by_id_round_trip(self):
-        self.assertEqual(self.generate(), [intent.PLAN_TABLE, intent.PRICE_TABLE])
+        self.assertEqual(self.generate(), ["tblFixture", intent.PRICE_TABLE])
         files = sorted(self.args.outdir.rglob("*.xlsx"))
         self.assertEqual(len(files), 2)
         for path, brand, cost, total in zip(files, ("甲", "乙"), (4.25, 0.75), (12.75, 1.5)):

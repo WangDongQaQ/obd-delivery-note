@@ -22,7 +22,7 @@ class ArchiveTest(unittest.TestCase):
         self.root = Path(folder.name)
         self.source = self.root / "final.json"
         self.out = self.root / "output"
-        self.row = {"商品名": "新品杯", "品牌": "示例", "合作模式": "采购", "数量": 8,
+        self.row = {"商品名": "新品杯", "品牌": "示例", "合作方": "示例工作室", "合作模式": "采购", "数量": 8,
                     "进货价": "6.50", "建议零售价": 18}
 
     def generate(self, source=None, *flags):
@@ -63,7 +63,7 @@ class ArchiveTest(unittest.TestCase):
         ws.append(["合计", None, None, None, 8, 52])
         wb.save(path)
         wb.close()
-        self.generate(path)
+        self.generate(path, "--partner", "示例工作室")
         read = load_workbook(next(self.out.glob("*.xlsx")), read_only=True)
         try:
             self.assertEqual((read.active["B2"].value, read.active["D5"].value, read.active["B7"].value),

@@ -16,7 +16,7 @@ class PlanSourceTest(unittest.TestCase):
 
         def read(config, base, table, view=None):
             calls.append((base, table, view))
-            return [{"record_id": "recSeed", "品牌": "甲", "商品": "杯", "数量": 1,
+            return [{"供货方": "合作方甲", "record_id": "recSeed", "品牌": "甲", "商品": "杯", "数量": 1,
                      "进货价": 10, "合作模式": "采购"}]
 
         with patch.object(cli, "load_config", return_value=cfg), patch.object(cli, "pull_base_records", side_effect=read), \
@@ -49,9 +49,9 @@ class PlanSourceTest(unittest.TestCase):
         def read(config, base, table, view=None):
             calls.append((base, table, view))
             if table == "tblPrice":
-                return [{"record_id": "recPrice", "品牌": "甲", "SKU-品名": "杯", "合作模式": "采购",
+                return [{"供货方": "合作方甲", "record_id": "recPrice", "品牌": "甲", "SKU-品名": "杯", "合作模式": "采购",
                          "单据日期": "2026-11-30", "进货价": 10}]
-            return [{"record_id": "recDemand", "品牌": "甲", "商品名": "杯", "数量": 2, "合作模式": "采购"}]
+            return [{"供货方": "合作方甲", "record_id": "recDemand", "品牌": "甲", "商品名": "杯", "数量": 2, "合作模式": "采购"}]
 
         with patch.object(cli, "load_config", return_value=cfg), patch.object(cli, "pull_base_records", side_effect=read), \
              contextlib.redirect_stdout(io.StringIO()):

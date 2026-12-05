@@ -37,6 +37,7 @@ from openpyxl.utils.units import pixels_to_EMU
 from PIL import Image, ImageOps
 
 from deposit import deposit_for_order
+from partner import PartnerResolver, history_order_ids, partner_input
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(SKILL_DIR, "config.json")
@@ -88,12 +89,20 @@ def resolve_template(cfg, mode):
     if not filename:
         die(f"config.templates 没配 {mode} 模板")
     looked = []
-    for d in cfg.get("template_dirs") or ["assets/templates"]:
-        path = cfg_path(os.path.join(d, filename))
+    directories = list(cfg.get("template_dirs") or [])
+    if "assets/templates" not in directories:
+        directories.append("assets/templates")
+    for directory in directories:
+        path = cfg_path(os.path.join(directory, filename))
         looked.append(path)
-        if os.path.exists(path):
-            return path
-    die(f"找不到 {mode} 模板：先找过 {'；'.join(looked)}")
+        if os.path.isfile(path):
+            wb = load_workbook(path, read_only=True)
+            try:
+                if wb.active["A2"].value == "品牌" and wb.active["C2"].value == "合作方":
+                    return path
+            finally:
+                wb.close()
+    die(f"找不到含品牌和合作方的新版 {mode} 模板：{'；'.join(looked)}")
 
 
 def state_dir(cfg, override=None):
@@ -244,12 +253,15 @@ def resolve_plan_sources(cfg, args):
     args.base = history_base
 
 
-def pull_base_records(cfg, base_token, table_id, view_id=None, out_path=None):
+def pull_base_records(cfg, base_token, table_id, view_id=None, out_path=None, *, field_ids=None):
     """用 lark-cli 拉整表记录到 ndjson（先写文件再解析，数据不经过模型上下文）。"""
     fd, tmp = tempfile.mkstemp(suffix=".ndjson", dir=_lark_tmpdir())
     os.close(fd)
     args = ["base", "+record-list", "--base-token", base_token, "--table-id", table_id,
             "--limit", "2000", "--format", "ndjson", "--output", tmp, "--as", "user", "--overwrite"]
+    if field_ids:
+        for key in field_ids:
+            args += ["--field-id", key]
     if view_id:
         args += ["--view-id", view_id]
     try:
@@ -361,7 +373,15 @@ def load_items_from_url(cfg, url, final=False):
     view_id = view.group(1) if view else None
     print(f"读飞书：base={base_token} table={table_id}" + (f" view={view_id}" if view_id else ""), file=sys.stderr)
     rows = pull_base_records(cfg, base_token, table_id, view_id)
-    return rows_to_items(rows, final)
+    items = rows_to_items(rows, final)
+    from intent import PRICE_TABLE
+    intent_cfg = cfg.get("intent") or {}
+    if table_id == (intent_cfg.get("history_table_id") or PRICE_TABLE):
+        for item in items:
+            record_id = item["raw"].get("record_id")
+            if record_id:
+                item["source_order_ref"] = (base_token, record_id)
+    return items
 
 
 DEPOSIT_COLUMNS = {
@@ -481,6 +501,7 @@ def apply_deposit(items, brand, terms, where):
     if not matches or not terms:
         deposit_error(where, f"品牌“{brand}”的押金缺少约定内容或对应的寄售商品")
     for item in matches:
+        item["brand_deposit"] = True
         merge_deposit(item.setdefault("deposit_terms", {}), terms, where)
 
 
@@ -534,7 +555,9 @@ def rows_to_items(rows, final=False):
         if str(status or "").strip() in UNSHIPPED or str(note).strip() in UNSHIPPED:
             qty = None if actual_key and qty else 0
             actual_key = actual_key or "状态"
-        brand = first(values.get("品牌") or values.get("供货商") or values.get("brand"))
+        from intent import brand_id, text_brand
+        brand = text_brand(row)
+        brand_link = brand_id(row)
         mode = first(values.get("合作模式") or values.get("合作方式") or values.get("mode"))
         if final:
             from intent import numeric_alias, text_alias, text_brand, variants
@@ -557,10 +580,6 @@ def rows_to_items(rows, final=False):
             if mode and mode not in MODES:
                 raise ValueError(f"{name} 的合作模式“{mode}”待明确")
             brand = text_brand(values)
-            if not brand and " · " in str(name):
-                brand = str(name).split(" · ", 1)[0].strip()
-            if not brand:
-                raise ValueError(f"{name} 缺少品牌，请补充本批品牌")
             name = text_alias(values, (*NAME_KEYS, "商品", "商品名称", "货品|系列", "name"))
             dims = variants(row)
             values_for_final = {
@@ -586,6 +605,9 @@ def rows_to_items(rows, final=False):
             "qty": qty,
             "qty_confirmed": actual_key is not None,
             "qty_note": str(note).strip(),
+            "brand_record_id": brand_link,
+            "partner_input": partner_input(row),
+            "history_order_ids": history_order_ids(row),
             "brand": brand,
             "mode": mode if mode in MODES else None,
             "shipment_id": values.get("发货单号") or values.get("shipment_id"),
@@ -652,6 +674,13 @@ def parse_item_table(rows, header, where, sheet_source=None, final=False):
     if brand and re.search(r"[/／、]", brand):
         brand = None
     mode = next((r[3] for r in rows[:header_row] if len(r) > 3 and r[2] == "合作模式" and r[3] in MODES), None)
+    header_partner = None
+    for meta in rows[:header_row]:
+        for label, value in zip(meta, meta[1:]):
+            if label in ("合作方", "供货方", "供货商") and value:
+                if header_partner and header_partner != value:
+                    raise ValueError(f"{where} 表头合作方冲突")
+                header_partner = value
     if final:
         from intent import check_headers
         check_headers(columns, where)
@@ -687,8 +716,12 @@ def parse_item_table(rows, header, where, sheet_source=None, final=False):
         if not name or column_key(name) in SUMMARY_LABELS or deposit_key(name) or deposit_memo:
             summaries.append((row, location))
             continue
-        if brand and not record.get("品牌") and (final or not record.get("供货商")):
+        if brand and not record.get("品牌"):
             record["品牌"] = brand
+        if header_partner:
+            if partner_input(record) not in (None, header_partner):
+                raise ValueError(f"{location} 明细与表头的合作方冲突")
+            record["合作方"] = header_partner
         if mode and not record.get("合作模式") and not record.get("合作方式"):
             record["合作模式"] = mode
         if final and header_row and rows[0][0] == "意向补货单":
@@ -1118,12 +1151,12 @@ def _col_px(ws, col_idx):
     return int(round(width * 7)) + 5
 
 
-def build_workbook(template, out_path, brand, date_str, mode, items, image_paths, deposit=None):
-    if not brand or re.search(r"[/／、]", brand) or any(
-        item.get("brand") != brand or item.get("mode") != mode or (item.get("qty") or 0) <= 0
+def build_workbook(template, out_path, brand, partner, date_str, mode, items, image_paths, deposit=None):
+    if not brand or not partner or re.search(r"[/／、]", brand) or any(
+        item.get("brand") != brand or item.get("partner") != partner or item.get("mode") != mode or (item.get("qty") or 0) <= 0
         for item in items
     ):
-        die("一张进货单只允许一个品牌和合作模式，且每行实发数量必须大于 0")
+        die("一张进货单只允许一个品牌、一个合作方和一种合作模式，且每行数量必须大于 0")
     wb = load_workbook(template)
     if len(wb.worksheets) != 1:
         die(f"模板必须只有一个工作表：{template}")
@@ -1218,7 +1251,11 @@ def build_workbook(template, out_path, brand, date_str, mode, items, image_paths
         ws.cell(row, 2).value = value
 
     # 单据信息
+    if ws["A2"].value != "品牌" or ws["C2"].value != "合作方":
+        raise ValueError(f"模板缺少新版品牌／合作方表头：{template}")
     ws["B2"] = brand
+    ws["D2"] = partner
+    ws["B2"].data_type = ws["D2"].data_type = "s"
     ws["B3"] = date_str
     ws["D3"] = mode
 
@@ -1261,19 +1298,19 @@ def build_workbook(template, out_path, brand, date_str, mode, items, image_paths
         ws.cell(10 + delta + idx, 2).number_format = COUNT if idx == len(summary) - 1 else MONEY
     wb.save(out_path)
     wb.close()
-    verify_workbook(out_path, brand, mode, items, deposit)
+    verify_workbook(out_path, brand, partner, mode, items, deposit)
     return out_path
 
 
-def verify_workbook(path, brand, mode, items, deposit):
+def verify_workbook(path, brand, partner, mode, items, deposit):
     from intent import COUNT, MONEY, RATE, numeric
     book = load_workbook(path, read_only=True)
     try:
         ws = book.active
         cells = list(ws.iter_rows())
         records = [[c.value for c in row] for row in cells]
-        if records[1][1] != brand or records[2][3] != mode:
-            raise ValueError(f"{path} 品牌或合作模式不符")
+        if records[1][:4] != ["品牌", brand, "合作方", partner] or records[2][3] != mode:
+            raise ValueError(f"{path} 品牌、合作方或合作模式不符")
         def check(cell, raw, kind, fmt):
             expected = numeric(raw, kind)
             if expected is None or cell.data_type != "n" or cell.number_format != fmt or Decimal(str(cell.value)) != expected:
@@ -1305,7 +1342,37 @@ def verify_workbook(path, brand, mode, items, deposit):
 
 
 # ---------------------------------------------------------------- 主流程
-def enrich(items, stock_index, all_series, cfg):
+def resolve_item_partner(resolver, row, brand, mode, context_partner):
+    from intent import variants
+    explicit = row.get("partner_input")
+    original = row.get("input_row", row.get("raw", {}))
+    if context_partner and isinstance(explicit, str) and explicit != context_partner:
+        raise ValueError(f"{row['name']} 的行内合作方与 --partner 不符")
+    name = resolver.resolve(brand, mode, row.get("input_name", row["name"]),
+                            explicit=explicit or context_partner, brand_record_id=row.get("brand_record_id"),
+                            order_ids=row.get("history_order_ids", ()), dimensions=variants(original))
+    if context_partner and name != context_partner:
+        raise ValueError(f"{row['name']} 的档案合作方与 --partner 不符")
+    return name
+
+
+def partner_stock_rows(rows, resolver, item, brand, mode, context_partner):
+    """When the stock data distinguishes suppliers, only use this supplier's values."""
+    candidates = [r for r in rows if not mode or first(r.get("合作方式")) == mode]
+    tagged = [r for r in candidates if partner_input(r)]
+    if not tagged:
+        return rows
+    if not mode and not (item.get("partner_input") or context_partner):
+        latest = max(str(r.get("进货时间") or "") for r in candidates)
+        modes = {first(r.get("合作方式")) for r in candidates if str(r.get("进货时间") or "") == latest}
+        if len(modes) != 1 or not modes <= set(MODES):
+            raise ValueError(f"{brand} · {item['name']} 请明确本批采购／寄售模式")
+        mode = modes.pop()
+    name = resolve_item_partner(resolver, item, brand, mode, context_partner)
+    return [r for r in tagged if (not mode or first(r.get("合作方式")) == mode) and resolver.matches_partner(r, name)]
+
+
+def enrich(items, stock_index, all_series, cfg, resolver, context_partner):
     """匹配 + 查价格/分成/图；返回 (rows, problems)。"""
     problems = {"unmatched": [], "low_confidence": [], "no_image": [], "no_price": []}
     out = []
@@ -1318,6 +1385,9 @@ def enrich(items, stock_index, all_series, cfg):
         series_display = next((r.get("货品|系列") for r in rows if r.get("货品|系列")), series)
         if score < 1.0:
             die(f"{item['name']} 只有近似匹配（{brand} · {series_display}），请核实规格", 2)
+        rows = partner_stock_rows(rows, resolver, item, brand, item.get("mode"), context_partner)
+        if not rows:
+            raise ValueError(f"{brand} · {item['name']} 没有本批合作方对应的货品档案，请核实")
         row = pick_stock_row(rows, item.get("mode"))
         stock_mode = first(row.get("合作方式"))
         inferred_mode = not item.get("mode")
@@ -1350,6 +1420,12 @@ def enrich(items, stock_index, all_series, cfg):
             "name": display_name,
             "brand": brand,
             "series": series,
+            "brand_record_id": item.get("brand_record_id"),
+            "partner_input": item.get("partner_input"),
+            "input_name": item["name"],
+            "input_row": item.get("raw", {}),
+            "history_order_ids": item.get("history_order_ids", ()),
+            "brand_deposit": item.get("brand_deposit", False),
             "mode": mode,
             "qty": item["qty"],
             "retail": retail,
@@ -1367,7 +1443,7 @@ def enrich(items, stock_index, all_series, cfg):
     return out, problems
 
 
-def archive_lines(cfg, args, items):
+def archive_lines(cfg, args, items, resolver):
     from intent import product_names, same_item, variants
     from decimal import ROUND_HALF_UP
 
@@ -1412,6 +1488,7 @@ def archive_lines(cfg, args, items):
             sku = row.get("货品|系列") or row.get("产品名") or row.get("品名")
             if sku and same_item(names, dims, product_names(sku, [brand]), variants(row)):
                 matches.append(row)
+        matches = partner_stock_rows(matches, resolver, item, brand, mode, args.partner)
         newest = max((str(r.get("进货时间") or "") for r in matches), default="")
         batch = [r for r in matches if str(r.get("进货时间") or "") == newest]
         def confirmed_or_stock(label, key, kind):
@@ -1440,7 +1517,7 @@ def archive_lines(cfg, args, items):
         image = resolve_image(cfg, matches, brand, series, args.imgs_dir)
         if not image:
             problems["no_image"].append(display)
-        rows.append({**item, "name": display, "series": series, "retail": retail, "unit": unit,
+        rows.append({**item, "input_name": name, "name": display, "series": series, "retail": retail, "unit": unit,
                      "share": share, "rate": rate, "image": image, "note": item.get("qty_note") or "",
                      "amount": unit * item["qty"]})
     print(f"本批归档 {len(rows)} 行，零数量排除 {ignored} 行", file=sys.stderr)
@@ -1454,7 +1531,7 @@ def sanitize(name):
 def plan_groups(rows):
     groups = collections.OrderedDict()
     for item in rows:
-        key = (item["brand"], item["mode"])
+        key = (item["brand"], item["partner"], item["mode"])
         groups.setdefault(key, []).append(item)
     return groups
 
@@ -1463,7 +1540,7 @@ def deduplicate(rows):
     seen = collections.defaultdict(dict)
     kept, duplicates = [], []
     for row in rows:
-        key = (row["brand"], row["mode"], norm_name(row["series"]))
+        key = (row["brand"], row["partner"], row["mode"], norm_name(row["series"]))
         shipment = str(row.get("shipment_id") or "").strip()
         existing = seen[key]
         if shipment in existing:
@@ -1486,12 +1563,12 @@ def print_report(report):
     total_qty = sum(f["qty"] for f in files)
     total_amt = round(sum(f["amount"] for f in files), 2)
     print(f"\n生成 {len(files)} 张单：{report['date']}，共 {total_qty} 件，货值 {total_amt} 元\n")
-    print("| 品牌 | 合作模式 | 品数 | 数量（件） | 货值（元） | 文件 |")
-    print("|---|---|---|---|---|---|")
+    print("| 品牌 | 合作方 | 合作模式 | 品数 | 数量（件） | 货值（元） | 文件 |")
+    print("|---|---|---|---|---|---|---|")
     for f in files:
-        print(f"| {f['brand']} | {f['mode']} | {len(f['items'])} | {f['qty']} | {f['amount']:.2f} | {os.path.basename(f['file'])} |")
+        print(f"| {f['brand']} | {f['partner']} | {f['mode']} | {len(f['items'])} | {f['qty']} | {f['amount']:.2f} | {os.path.basename(f['file'])} |")
     for f in files:
-        print(f"\n### {os.path.basename(f['file'])}（{f['brand']} · {f['mode']}，{f['qty']} 件）\n")
+        print(f"\n### {os.path.basename(f['file'])}（{f['brand']} · {f['partner']} · {f['mode']}，{f['qty']} 件）\n")
         if f.get("deposit"):
             print(f"本单押金：{f['deposit']['amount']:.2f} 元\n")
         head = "| 产品名 | 建议零售价（元） | 分成 | 单价（元） | 数量（件） |"
@@ -1562,7 +1639,7 @@ def default_input_url(cfg):
     return url
 
 
-def shipment_lines(cfg, args, items):
+def shipment_lines(cfg, args, items, resolver):
     # 同批已有实发反馈时，不能用其他无实发证明的行补齐 0 或空值。
     allow_confirmed_generic = args.confirmed_quantity and not any(it.get("qty_confirmed") for it in items)
     for item in items:
@@ -1583,7 +1660,8 @@ def shipment_lines(cfg, args, items):
         items = keep
     known_quantities = collections.defaultdict(set)
     def input_key(it):
-        return (norm_name(it.get("brand")), norm_name(it["name"]), it.get("mode"), str(it.get("shipment_id") or ""))
+        return (norm_name(it.get("brand")), norm_name(it["name"]), it.get("mode"),
+                json.dumps(it.get("partner_input"), sort_keys=True), str(it.get("shipment_id") or ""))
 
     for it in items:
         if (it.get("qty_confirmed") or allow_confirmed_generic) and it["qty"] is not None:
@@ -1612,7 +1690,7 @@ def shipment_lines(cfg, args, items):
     print(f"货品清单 {len(stock_rows)} 行 / {len(stock_index)} 款；本次实发 {len(items)} 行"
           + (f"（另有 {zero_count} 行实发为 0 未列入）" if zero_count else ""), file=sys.stderr)
 
-    rows, problems = enrich(items, stock_index, all_series, cfg)
+    rows, problems = enrich(items, stock_index, all_series, cfg, resolver, args.partner)
     if problems["unmatched"] and not args.skip_unmatched:
         die("以下商品未匹配，暂缓生成：" + "、".join(it["name"] for it in problems["unmatched"]), 2)
     if not rows:
@@ -1634,35 +1712,58 @@ def cmd_build(cfg, args):
     if not source:
         die("没给 --input，config.restock 里也没配 base_token")
     items = load_items(cfg, source, final=args.final)
+    partner_base = plan_location(cfg, args.base)[0] if args.base else None
+    resolver = PartnerResolver(cfg, pull_base_records, partner_base)
+    for item in items:
+        ref = item.pop("source_order_ref", None)
+        if ref and ref[0] == resolver.base:
+            item["history_order_ids"] = history_order_ids(item["raw"], ref[1])
+        if not item.get("brand"):
+            if item.get("brand_record_id"):
+                item["brand"] = resolver.brand_for_id(item["brand_record_id"])
+            elif args.final and item.get("qty"):
+                supplier = item.get("partner_input") or args.partner
+                mode = item.get("mode") or args.mode
+                if supplier and mode:
+                    item["brand"] = resolver.brand_for_partner(
+                        supplier, mode, item["name"], dimensions=item.get("variants"),
+                        order_ids=item.get("history_order_ids", ()),
+                    )
+                elif not supplier and " · " in item["name"]:
+                    item["brand"] = item["name"].split(" · ", 1)[0].strip()
     if args.final:
         if args.brand:
             brands = {b.strip() for b in args.brand.split(",") if b.strip()}
             items = [it for it in items if it.get("brand") in brands]
-        rows, problems = archive_lines(cfg, args, items)
+        rows, problems = archive_lines(cfg, args, items, resolver)
     else:
-        rows, problems = shipment_lines(cfg, args, items)
+        rows, problems = shipment_lines(cfg, args, items, resolver)
     terms = collections.defaultdict(list)
     for row in rows:
-        if row["mode"] == "寄售" and "deposit_terms" in row:
-            terms[row["brand"]].append(row["deposit_terms"])
+        row["partner"] = resolve_item_partner(resolver, row, row["brand"], row["mode"], args.partner)
+        if row["mode"] == "寄售" and row.get("deposit_terms"):
+            terms[row["brand"], row["partner"], row["mode"]].append(row["deposit_terms"])
+    groups = plan_groups(rows)
+    for brand in {r["brand"] for r in rows if r.get("brand_deposit")}:
+        if sum(b == brand and m == "寄售" for b, _, m in groups) > 1:
+            raise ValueError(f"{brand} 涉及多个寄售合作方，请将本批押金归到具体合作方")
     if not args.final:
         rows, problems["duplicate"] = deduplicate(rows)
-    groups = plan_groups(rows)
+        groups = plan_groups(rows)
     deposits = {}
-    for brand, mode in groups:
-        if mode == "寄售" and terms[brand]:
-            try:
-                deposit = deposit_for_order(terms[brand], groups[(brand, mode)])
-            except ValueError as exc:
-                die(f"{brand}：{exc}", 2)
-            if deposit:
-                deposits[(brand, mode)] = deposit
+    for key, clauses in terms.items():
+        try:
+            deposit = deposit_for_order(clauses, groups[key])
+        except ValueError as exc:
+            die(f"{key[0]} · {key[1]}：{exc}", 2)
+        if deposit:
+            deposits[key] = deposit
     if args.dry_run:
         report = {"date": date_str, "outdir": outdir, "files": [], "problems": problems, "dry_run": True}
-        for (brand, mode), group in groups.items():
-            report["files"].append({"brand": brand, "mode": mode, "qty": sum(g["qty"] for g in group),
+        for (brand, partner, mode), group in groups.items():
+            report["files"].append({"brand": brand, "partner": partner, "mode": mode, "qty": sum(g["qty"] for g in group),
                                     "amount": round(sum(g["amount"] for g in group), 2),
-                                    "deposit": deposits.get((brand, mode)), "items": group, "file": "", "preview": ""})
+                                    "deposit": deposits.get((brand, partner, mode)), "items": group, "file": "", "preview": ""})
         print_report(report)
         print("\n（--dry-run 演练，没有写文件）")
         return report
@@ -1672,18 +1773,21 @@ def cmd_build(cfg, args):
     if not args.no_preview:
         os.makedirs(preview_dir, exist_ok=True)
     prefix = args.prefix or cfg.get("filename_prefix") or "onbaordingland"
-    stems = {key: f"{prefix}_{sanitize(key[0])}_{date_str}_{key[1]}清单" for key in groups}
+    stems = {}
+    for brand, partner, mode in groups:
+        label = sanitize(brand) if partner == brand else f"{sanitize(brand)}_{sanitize(partner)}"
+        stems[brand, partner, mode] = f"{prefix}_{label}_{date_str}_{mode}清单"
     if len({stem.casefold() for stem in stems.values()}) != len(stems):
         die("拆单文件名重复，请核对品牌名称", 2)
     report = {"date": date_str, "outdir": outdir, "files": [], "problems": problems, "warnings": []}
     with tempfile.TemporaryDirectory(dir=outdir) as stage:
-        for (brand, mode), group in groups.items():
+        for (brand, partner, mode), group in groups.items():
             template = resolve_template(cfg, mode)
-            stem = stems[(brand, mode)]
+            stem = stems[(brand, partner, mode)]
             out_path = os.path.join(outdir, stem + ".xlsx")
             image_paths = [it["image"] for it in group]
             staged = os.path.join(stage, stem + ".xlsx")
-            build_workbook(template, staged, brand, date_str, mode, group, image_paths, deposits.get((brand, mode)))
+            build_workbook(template, staged, brand, partner, date_str, mode, group, image_paths, deposits.get((brand, partner, mode)))
             preview_path = ""
             if not args.no_preview:
                 preview_path = os.path.join(preview_dir, stem + ".png")
@@ -1694,10 +1798,10 @@ def cmd_build(cfg, args):
                     warn(f"预览导出失败（{out_path}）：{exc}")
                     preview_path = ""
             report["files"].append({
-                "brand": brand, "mode": mode,
+                "brand": brand, "partner": partner, "mode": mode,
                 "qty": sum(it["qty"] for it in group),
                 "amount": round(sum(it["amount"] for it in group), 2),
-                "deposit": deposits.get((brand, mode)), "items": group, "file": out_path, "preview": preview_path,
+                "deposit": deposits.get((brand, partner, mode)), "items": group, "file": out_path, "preview": preview_path,
             })
 
 
@@ -1764,6 +1868,8 @@ def main(argv=None):
                               "省略则读 config.restock 里的补货表")
     p_build.add_argument("--outdir", "-o", help="输出目录（默认取 config.default_outdir）")
     p_build.add_argument("--date", help="单据日期 YYYYMMDD（默认今天）")
+    p_build.add_argument("--base", help="合作方关联档案所在的货盘管理 Base token、Base 链接或 Wiki 链接")
+    p_build.add_argument("--partner", help="用户已确认的本批合作方，须与行内信息一致")
     p_build.add_argument("--brand", help="只做这些品牌（逗号分隔）")
     p_build.add_argument("--mode", choices=MODES, help="只做某一合作模式")
     p_build.add_argument("--min-qty", type=int, default=1, help="小于这个数量的行跳过（默认 1）")
@@ -1786,6 +1892,7 @@ def main(argv=None):
     plan.add_argument("--base", help="历史进货单所属 Base；无 --input 时可提供本次需求子表链接")
     plan.add_argument("--table-id", help="本次飞书需求子表 ID")
     plan.add_argument("--view-id", help="本次飞书需求视图 ID")
+    plan.add_argument("--partner", help="用户本次明确说明的合作方，用于缺少该字段的行")
     plan.add_argument("--allow-missing-price", action="store_true",
                       help="用户已同意本批列出的无历史进价商品留空，保留商品与件数")
     plan.add_argument("--dry-run", action="store_true", help="回读审核后输出文字明细")

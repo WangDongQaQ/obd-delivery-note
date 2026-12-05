@@ -19,12 +19,12 @@ class MissingPriceTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.input = self.root / "补货.json"
-        self.args = SimpleNamespace(input=str(self.input), outdir=self.root / "out",
+        self.args = SimpleNamespace(partner="示例合作方", input=str(self.input), outdir=self.root / "out",
                                     base="base", dry_run=False, allow_missing_price=False)
         self.common = {"品牌": "甲", "合作模式": "采购", "数量": 3}
         self.items = [dict(self.common, 商品="书签"), dict(self.common, 商品="水杯", 新品="是"),
                       dict(self.common, 商品="笔架")]
-        self.history = [{"品牌": "甲", "合作模式": "采购", "SKU-品名": "书签",
+        self.history = [{"供货方": "示例合作方", "品牌": "甲", "合作模式": "采购", "SKU-品名": "书签",
                          "record_id": "recA", "单据日期": "2026-10-15", "进货价": 2.75}]
 
     def generate(self, fetch=None):

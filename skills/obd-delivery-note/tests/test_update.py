@@ -26,6 +26,7 @@ def skill_files(version):
         "scripts/delivery_note.py": "",
         "scripts/deposit.py": "",
         "scripts/intent.py": "",
+        "scripts/partner.py": "",
         "scripts/preview.py": "",
     }
     for name in templates.values():

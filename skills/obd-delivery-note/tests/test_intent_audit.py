@@ -19,7 +19,7 @@ class IntentAuditTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.args = SimpleNamespace(input=None, base=None, dry_run=False, outdir=self.root / "out")
+        self.args = SimpleNamespace(partner="示例合作方", input=None, base=None, dry_run=False, outdir=self.root / "out")
 
     def generate(self, pull=None):
         def unexpected(*args):

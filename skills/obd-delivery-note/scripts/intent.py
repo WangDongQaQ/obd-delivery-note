@@ -228,7 +228,7 @@ def latest_field(matches, key, kind):
     return values.pop(), day, sorted({r["record_id"] for r, _ in records})
 
 
-def prepare(row, index, table, *, allow_missing_price=False):
+def prepare(row, index, table, *, allow_missing_price=False, partner_matches=None):
     brand, mode, name = input_identity(row)
     base_name = text_alias(row, NAME_KEYS)
     names = product_names(base_name, [brand])
@@ -242,13 +242,18 @@ def prepare(row, index, table, *, allow_missing_price=False):
         if brand_id(row) and brand_id(row) != brand_id(record):
             continue
         old_dims = variants(record)
-        if same_item(names, dims, history_names, old_dims):
+        exact = same_item(names, dims, history_names, old_dims)
+        partial = names & history_names and not any(normalized(dims[k]) != normalized(old_dims[k])
+                                                     for k in dims.keys() & old_dims.keys())
+        possible = not dims and any(full.startswith(short) and full[len(short):][:1] in ("-", " ", "（", "(", "/", "【")
+                                    for short in names for full in history_names)
+        if not (exact or partial or possible) or (partner_matches is not None and not partner_matches(record)):
+            continue
+        if exact:
             matches.append(record)
-        elif names & history_names and not any(normalized(dims[k]) != normalized(old_dims[k])
-                                               for k in dims.keys() & old_dims.keys()):
+        elif partial:
             missing_specs.update(old_dims.keys() - dims.keys())
-        elif not dims and any(full.startswith(short) and full[len(short):][:1] in ("-", " ", "（", "(", "/", "【")
-                              for short in names for full in history_names):
+        else:
             possible_variants.add(field(record, "SKU-品名") or field(record, "原单品名"))
     if len({brand_id(r) for r in matches if brand_id(r)}) > 1:
         raise ValueError("同名商品涉及多个品牌档案，请核实品牌")
@@ -297,6 +302,7 @@ QTY_KEYS = ("需求补货量", "计划数量", "数量", "qty")
 
 
 def text_rows(text, source):
+    from partner import HISTORY_ORDER_KEYS
     rows, context, item = [], {}, None
     pending = None
     attributes = {*QTY_KEYS, *UNIT_KEYS, *NEW_KEYS, "建议零售价", "建议零售价（元）", "我方分成",
@@ -313,20 +319,21 @@ def text_rows(text, source):
         if len(parts) != 2:
             raise ValueError(f"{location} 无法识别：{line}")
         key, value = (p.strip() for p in parts)
-        if key in ("品牌", "合作模式", "合作方式"):
+        if key in ("品牌", "合作模式", "合作方式", "合作方", "合作方名称", "供货方", "供货商", "供应商"):
             if item is not None:
                 rows.append(item)
                 item = None
             if not value:
                 raise ValueError(f"{location} 缺少{key}")
             if key == "品牌":
-                if pending is not None:
+                if pending is not None and "品牌" in context:
                     raise ValueError(f"{pending} 所在的分组没有商品")
-                context = {"品牌": value}
+                context = {**context, "品牌": value} if pending is not None else {"品牌": value}
             else:
-                if pending is not None and "合作模式" in context and context["合作模式"] != value:
-                    raise ValueError(f"{location} 分组合作模式冲突")
-                context["合作模式"] = value
+                label = "合作模式" if key in ("合作模式", "合作方式") else "合作方"
+                if pending is not None and label in context and context[label] != value:
+                    raise ValueError(f"{location} 分组{label}冲突")
+                context[label] = value
             pending = pending or location
         elif key in NAME_KEYS:
             if not value:
@@ -335,7 +342,7 @@ def text_rows(text, source):
                 rows.append(item)
             item = SourceRow({**context, "商品名称": value}, location)
             pending = None
-        elif key in attributes:
+        elif key in attributes or key.casefold() in HISTORY_ORDER_KEYS:
             if item is None:
                 raise ValueError(f"{location} {key}没有对应商品")
             if key in item and item[key] != value:
@@ -439,11 +446,11 @@ def order_totals(lines):
     return quantity, None, note
 
 
-def write_sheet(path, brand, mode, lines):
+def write_sheet(path, brand, mode, lines, partner):
     wb = Workbook()
     ws = wb.active
     ws.title = "意向补货单"
-    ws.append(["意向补货单", brand, mode])
+    ws.append(["意向补货单", brand, mode, "合作方", partner])
     ws.append(HEAD)
     for cells in lines:
         ws.append(cells)
@@ -462,17 +469,17 @@ def write_sheet(path, brand, mode, lines):
     for row in range(3, ws.max_row):
         ws.cell(row, 1).data_type = ws.cell(row, 7).data_type = ws.cell(row, 8).data_type = "s"
         ws.cell(row, 7).alignment = Alignment(wrap_text=True, vertical="center")
-    ws["B1"].data_type = "s"
+    ws["B1"].data_type = ws["E1"].data_type = "s"
     wb.save(path)
     wb.close()
 
 
-def audit_sheet(path, brand, mode, lines):
+def audit_sheet(path, brand, mode, lines, partner):
     wb = load_workbook(path, read_only=True)
     try:
         ws = wb.active
         rows = list(ws.iter_rows())
-        if ([c.value for c in rows[0][:3]] != ["意向补货单", brand, mode]
+        if ([c.value for c in rows[0][:5]] != ["意向补货单", brand, mode, "合作方", partner]
                 or tuple(c.value for c in rows[1]) != HEAD or len(rows) != len(lines) + 3):
             raise ValueError(f"{path.name} 品牌、合作模式、表头或行数不符")
         actual = Counter()
@@ -499,6 +506,7 @@ def audit_sheet(path, brand, mode, lines):
 
 
 def run(cfg, args, pull, sanitize):
+    from partner import PartnerResolver, history_order_ids, partner_input
     settings = cfg.get("intent") or {}
     base = args.base or settings.get("base_token")
     history_table = settings.get("history_table_id") or PRICE_TABLE
@@ -524,6 +532,8 @@ def run(cfg, args, pull, sanitize):
     expected = Counter()
     omitted = Counter()
     feishu_input = not args.input
+    same_base = not feishu_input or not getattr(args, "demand_base", None) or args.demand_base == base
+    resolver = PartnerResolver(cfg, pull, base)
     if feishu_input and inputs and not any(isinstance(r, dict) and any(k in r for k in QTY_KEYS) for r in inputs):
         raise ValueError("指定需求表没有需求数量字段，请核对本次表格和表头")
     for i, row in enumerate(inputs, 1):
@@ -550,10 +560,26 @@ def run(cfg, args, pull, sanitize):
             if qty == 0:
                 omitted["零需求"] += 1
                 continue
+            if brand_id(row) and not same_base:
+                row = {key: value for key, value in row.items() if key != "品牌"}
+            if not text_brand(row):
+                if brand_id(row):
+                    row = dict(row, **{"品牌（检索）": resolver.brand_for_id(brand_id(row))})
+                else:
+                    supplied = partner_input(row) or getattr(args, "partner", None)
+                    if isinstance(supplied, list) and not same_base:
+                        supplied = supplied[0].get("name")
+                    if supplied:
+                        mode = text_alias(row, ("合作方式", "合作模式", "mode"))
+                        if mode not in ("采购", "寄售"):
+                            raise ValueError("请确认本次合作模式（采购或寄售）")
+                        brand = resolver.brand_for_partner(supplied, mode, text_alias(row, NAME_KEYS),
+                                                           dimensions=variants(row), order_ids=history_order_ids(row))
+                        row = dict(row, **{"品牌（检索）": brand})
             explicit_price = numeric_alias(row, UNIT_KEYS, "金额")
             expected[(*input_identity(row), int(qty), location)] += 1
             selected.append((location, row, int(qty), explicit_price))
-        except (ValueError, InvalidOperation) as e:
+        except (OSError, RuntimeError, ValueError, InvalidOperation) as e:
             label = next((row[k] for k in NAME_KEYS if row.get(k)), "")
             issues.append(f"{location} {label}：{e}")
     need_history = any(price is None and not marked_new(row) for _, row, _, price in selected)
@@ -566,20 +592,41 @@ def run(cfg, args, pull, sanitize):
             try:
                 history = fetch(history_table)
                 brand_names = {}
+                brand_records = None
                 if any(brand_id(r) for r in history):
-                    for record in fetch(settings.get("brand_table_id") or BRAND_TABLE):
+                    brand_records = fetch(settings.get("brand_table_id") or BRAND_TABLE)
+                    for record in brand_records:
                         if record.get("品牌名称"):
                             brand_names[record["record_id"]] = record["品牌名称"]
             except (OSError, RuntimeError) as exc:
                 history_error = str(exc)
             else:
                 index = history_index(history, brand_names)
+                resolver = PartnerResolver(cfg, pull, base, brands=brand_records, orders=history)
     groups = defaultdict(list)
     unpriced = []
     priced_new = []
     for location, row, qty, explicit_price in selected:
         try:
-            brand, mode, name, retail, unit, share, src = prepare(row, index, history_table, allow_missing_price=True)
+            brand, mode, name = input_identity(row)
+            explicit_partner = partner_input(row)
+            if isinstance(explicit_partner, list) and not same_base:
+                # Linked record IDs are local to the source Base. Resolve afresh using the
+                # authoritative brand archive unless the row also supplies a partner name.
+                explicit_partner = explicit_partner[0].get("name")
+            batch_partner = getattr(args, "partner", None)
+            if batch_partner and isinstance(explicit_partner, str) and batch_partner != explicit_partner:
+                raise ValueError("本批确认的合作方与明细中的合作方冲突，请核实")
+            source_id = row.get("record_id") if feishu_input and same_base and plan_table == history_table else None
+            order_ids = history_order_ids(row, source_id)
+            partner = resolver.resolve(brand, mode, text_alias(row, NAME_KEYS),
+                                       explicit=explicit_partner or batch_partner, brand_record_id=brand_id(row),
+                                       order_ids=order_ids, dimensions=variants(row))
+            if batch_partner and batch_partner != partner:
+                raise ValueError(f"合作方档案「{partner}」与本批确认的「{batch_partner}」不符")
+            brand, mode, name, retail, unit, share, src = prepare(
+                row, index, history_table, allow_missing_price=True,
+                partner_matches=lambda record: resolver.matches_partner(record, partner))
             if explicit_price is not None and explicit_price != unit:
                 raise ValueError("生成单价与本次输入不符")
             if unit is None:
@@ -590,8 +637,8 @@ def run(cfg, args, pull, sanitize):
             elif marked_new(row):
                 priced_new.append(f"{brand} · {name}（{mode}，进货价 {unit:.2f} 元）")
             amount = unit * qty if unit is not None else None
-            groups[brand, mode].append((name, retail, unit, share, qty, amount, src, location))
-        except (ValueError, InvalidOperation) as e:
+            groups[brand, mode, partner].append((name, retail, unit, share, qty, amount, src, location))
+        except (OSError, RuntimeError, ValueError, InvalidOperation) as e:
             label = next((row[k] for k in NAME_KEYS if row.get(k)), "")
             issues.append(f"{location} {label}：{e}")
     print(f"输入 {len(inputs)} 行，正需求 {len(selected)} 行，排除 {dict(omitted)}")
@@ -616,16 +663,16 @@ def run(cfg, args, pull, sanitize):
         batch = Path(tmp) / "batch"
         batch.mkdir()
         actual = Counter()
-        for number, ((brand, mode), lines) in enumerate(groups.items(), 1):
-            path = batch / f"{number:02d}_{sanitize(brand)}_{mode}_意向补货单.xlsx"
-            write_sheet(path, brand, mode, lines)
-            actual.update(audit_sheet(path, brand, mode, lines))
+        for number, ((brand, mode, partner), lines) in enumerate(groups.items(), 1):
+            path = batch / f"{number:02d}_{sanitize(brand)}_{sanitize(partner)}_{mode}_意向补货单.xlsx"
+            write_sheet(path, brand, mode, lines, partner)
+            actual.update(audit_sheet(path, brand, mode, lines, partner))
         if actual != expected or sum(expected.values()) != len(selected):
             raise ValueError("全批输入与 Excel 回读的来源行、品牌、商品或件数不一致")
         destination = out / ("意向补货单_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
         if args.dry_run:
-            for (brand, mode), lines in groups.items():
-                print(f"\n{brand} · {mode}")
+            for (brand, mode, partner), lines in groups.items():
+                print(f"\n{brand} · {mode}（合作方：{partner}）")
                 print("品名 | 建议零售价（元） | 进货价（元） | 我方分成 | 需求量（件） | 预计金额（元） | 进价来源 | 输入来源")
                 for name, retail, unit, share, qty, amount, source, location in lines:
                     price = f"{retail:.2f}" if retail is not None else "—"
@@ -636,8 +683,8 @@ def run(cfg, args, pull, sanitize):
             destination = "文字预览"
         else:
             batch.rename(destination)
-    for (brand, mode), lines in groups.items():
+    for (brand, mode, partner), lines in groups.items():
         qty, total, note = order_totals(lines)
         amount_text = note if note else f"预计金额 {total:,.2f} 元"
-        print(f"{brand} · {mode}：{len({r[0] for r in lines})} 款，{qty} 件，{amount_text}")
+        print(f"{brand} · {mode}（合作方：{partner}）：{len({r[0] for r in lines})} 款，{qty} 件，{amount_text}")
     print(f"审核通过：{len({k[0] for k in groups})} 个品牌，{len(groups)} 张单，{len(selected)} 行，{sum(q for _, _, q, _ in selected)} 件。\n{destination}")

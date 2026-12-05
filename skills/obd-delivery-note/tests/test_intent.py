@@ -18,12 +18,12 @@ class IntentTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.history = [{"SKU-品名": "甲 · 蓝色", "合作模式": ["采购"], "进货价": "4.25",
+        self.history = [{"供货方": "示例合作方", "SKU-品名": "甲 · 蓝色", "合作模式": ["采购"], "进货价": "4.25",
                          "建议零售价": 8, "单据日期": "2026-10-16", "record_id": "recA"}]
         self.rows = [{"品牌": "甲", "产品名": "蓝色", "数量": 3, "合作模式": "采购"},
                      {"品牌": "乙", "产品名": "蓝色", "数量": 2, "合作模式": "寄售",
                       "进货价": "0.75", "我方分成": "30.50%"}]
-        self.args = SimpleNamespace(dry_run=False, input=None, base="test", table_id="tblFixture", outdir=self.root / "out")
+        self.args = SimpleNamespace(partner="示例合作方", dry_run=False, input=None, base="test", table_id="tblFixture", outdir=self.root / "out")
 
     def generate(self):
         calls = []
@@ -88,8 +88,8 @@ class IntentTest(unittest.TestCase):
 
     def test_written_decimal_error_blocks_batch(self):
         original = intent.write_sheet
-        def corrupt(path, brand, mode, lines):
-            original(path, brand, mode, lines)
+        def corrupt(path, brand, mode, lines, partner):
+            original(path, brand, mode, lines, partner)
             if brand == "乙":
                 book = load_workbook(path)
                 book.active["C3"] = 7.5

@@ -34,6 +34,7 @@
   "intent": {
     "base_token": "",
     "history_table_id": "tbl2PpDcX1fQSIY6",
-    "brand_table_id": "tblyKL6HgmII6k28"
+    "brand_table_id": "tblyKL6HgmII6k28",
+    "partner_table_id": "tblkl17qH7TmtHPd"
   }
 }

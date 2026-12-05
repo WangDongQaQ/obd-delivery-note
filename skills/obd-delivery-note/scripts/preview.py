@@ -5,12 +5,16 @@
 只依赖 openpyxl + Pillow：按列宽行高、填充、细边框、合并单元格、文字换行和 B 列嵌入图
 还原个大概，不追求跟 Excel 像素级一致。
 """
+import colorsys
 import os
 import re
+from xml.etree import ElementTree
 
 from PIL import Image, ImageDraw, ImageFont
 import openpyxl
-from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.utils import range_boundaries
+
+from delivery_note import _col_px
 
 SCALE = 2
 BORDER_RGB = (150, 150, 150)
@@ -32,10 +36,6 @@ def _font(size_pt):
     return ImageFont.load_default()
 
 
-def _col_px(width):
-    return int(round((width or 8.43) * 7)) + 5
-
-
 def _pt2px(pt):
     return pt * 96.0 / 72.0
 
@@ -47,6 +47,35 @@ def _argb_to_rgb(argb):
         return tuple(int(argb[-6:][i:i + 2], 16) for i in (0, 2, 4))
     except ValueError:
         return None
+
+
+def _theme_palette(workbook):
+    if not workbook.loaded_theme:
+        return []
+    scheme = ElementTree.fromstring(workbook.loaded_theme).find(".//{*}clrScheme")
+    if scheme is None:
+        return []
+    by_name = {color.tag.split("}")[-1]: color[0].get("lastClr") or color[0].get("val")
+               for color in scheme if len(color)}
+    order = ("lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4",
+             "accent5", "accent6", "hlink", "folHlink")
+    return [_argb_to_rgb(by_name.get(key)) for key in order]
+
+
+def _color_rgb(color, palette):
+    if color is None:
+        return None
+    if color.type == "rgb":
+        return _argb_to_rgb(color.rgb)
+    if color.type != "theme" or not 0 <= color.theme < len(palette):
+        return None
+    rgb = palette[color.theme]
+    if rgb is None or not color.tint:
+        return rgb
+    hue, light, saturation = colorsys.rgb_to_hls(*(v / 255 for v in rgb))
+    tint = color.tint
+    light = light * (1 + tint) if tint < 0 else light * (1 - tint) + tint
+    return tuple(round(255 * v) for v in colorsys.hls_to_rgb(hue, light, saturation))
 
 
 def _cell_text(cell):
@@ -81,13 +110,12 @@ def render(xlsx_path, png_path, max_width=1700):
     ws = wb[wb.sheetnames[0]]
     ncols = min(ws.max_column, 8)
 
-    widths = []
-    for i in range(1, ncols + 1):
-        widths.append(_col_px(ws.column_dimensions[get_column_letter(i)].width))
+    palette = _theme_palette(wb)
+    widths = [_col_px(ws, col) for col in range(1, ncols + 1)]
     heights = []
     for r in range(1, ws.max_row + 1):
         h = ws.row_dimensions[r].height
-        heights.append(_pt2px(h) if h else _pt2px(14.5))
+        heights.append(_pt2px(h) if h else _pt2px(ws.sheet_format.defaultRowHeight or 14.5))
 
     total_w = sum(widths)
     if total_w * SCALE > max_width:
@@ -137,8 +165,8 @@ def render(xlsx_path, png_path, max_width=1700):
 
             fill = cell.fill
             if fill is not None and fill.fill_type == "solid":
-                rgb = _argb_to_rgb(fill.fgColor.rgb)
-                if rgb:
+                rgb = _color_rgb(fill.fgColor, palette)
+                if rgb is not None:
                     draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill=rgb)
 
             b = cell.border
@@ -177,7 +205,8 @@ def render(xlsx_path, png_path, max_width=1700):
                     tx = x1 - tw - 4 * SCALE
                 else:
                     tx = x0 + 4 * SCALE
-                draw.text((tx, ty), line, fill=(30, 30, 30), font=f)
+                ink = _color_rgb(cell.font.color, palette) or (30, 30, 30)
+                draw.text((tx, ty), line, fill=ink, font=f)
                 ty += line_h
 
     # B 列等嵌入图
@@ -202,6 +231,7 @@ def render(xlsx_path, png_path, max_width=1700):
         pic = pic.resize((max(1, int(w_px * SCALE)), max(1, int(h_px * SCALE))), Image.LANCZOS)
         img.paste(pic, (x, y))
 
+    wb.close()
     img.save(png_path)
     return png_path
 

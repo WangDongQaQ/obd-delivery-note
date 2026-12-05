@@ -131,7 +131,7 @@ class DeliveryNoteOfflineTest(unittest.TestCase):
         with open(txt, "w", encoding="utf-8") as fh:
             fh.write("青木制作 · 星形戒指 × 5\n色卡挂件 6\n")
         out = os.path.join(self.tmp, "text-out")
-        proc = run_build("--input", txt, "--outdir", out, "--state-dir", self.state, "--no-preview")
+        proc = run_build("--partner", "青木制作", "--input", txt, "--outdir", out, "--state-dir", self.state, "--no-preview")
         self.assertIn("1 张单", proc.stdout)
         files = [p for p in os.listdir(out) if p.endswith(".xlsx")]
         self.assertEqual(len(files), 1)
@@ -156,7 +156,7 @@ class DeliveryNoteOfflineTest(unittest.TestCase):
         wb.save(source)
 
         out = os.path.join(self.tmp, "feedback-out")
-        proc = run_build("--input", source, "--outdir", out, "--state-dir", self.state, "--no-preview")
+        proc = run_build("--partner", "栖川文具", "--input", source, "--outdir", out, "--state-dir", self.state, "--no-preview")
         files = [p for p in os.listdir(out) if p.endswith(".xlsx")]
         self.assertEqual(files, ["onbaordingland_栖川文具_20261117_采购清单.xlsx"])
         final = sheet(os.path.join(out, files[0]))
@@ -179,7 +179,7 @@ class DeliveryNoteOfflineTest(unittest.TestCase):
         self.assertEqual([(k, d.width) for k, d in final.column_dimensions.items()],
                          [(k, d.width) for k, d in template.column_dimensions.items()])
         self.assertEqual({str(v) for v in final.merged_cells.ranges},
-                         {"A1:F1", "B2:F2", "D3:F3", "B6:F6", "B7:F7", "B8:F8"})
+                         {"A1:F1", "D2:F2", "D3:F3", "B6:F6", "B7:F7", "B8:F8"})
 
 class ConsignmentDepositTest(unittest.TestCase):
     def setUp(self):
@@ -204,7 +204,7 @@ class ConsignmentDepositTest(unittest.TestCase):
         return filename
 
     def generate(self, source):
-        proc = subprocess.run(["bash", RUN, "--config", CONFIG, "build", "--input", source, "--no-preview",
+        proc = subprocess.run(["bash", RUN, "--config", CONFIG, "build", "--partner", self.brand, "--input", source, "--no-preview",
                                "--outdir", self.root, "--stock-ndjson", self.stock,
                                "--state-dir", self.root, "--date", "20261201"],
                               text=True, capture_output=True, env=OFFLINE_ENV)

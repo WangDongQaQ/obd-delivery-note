@@ -29,7 +29,7 @@ class FormalPurchaseTest(unittest.TestCase):
         stock = {"品牌": ["示例"], "货品|系列": "替芯", "合作方式": ["采购"],
                  "零售价（元）": 5.4, "单位采购成本（元）": 3.95,
                  "采购折扣率": 0.731481, "门店分成率": "不适用"}
-        item = {"品牌": "示例", "品名": "替芯", "实发数量": 3, "合作模式": "采购"}
+        item = {"品牌": "示例", "合作方": "示例工作室", "品名": "替芯", "实发数量": 3, "合作模式": "采购"}
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "items.json"

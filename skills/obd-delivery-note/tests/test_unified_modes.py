@@ -16,7 +16,7 @@ class UnifiedModeTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.args = SimpleNamespace(input=None, table_id="tblDemand", base="example",
+        self.args = SimpleNamespace(partner="示例合作方", input=None, table_id="tblDemand", base="example",
                                     outdir=Path(folder.name), dry_run=False, allow_missing_price=True)
         self.request = {"品牌": [{"id": "recBrand"}], "品牌（检索）": ["示例"],
                         "商品名称": "笔", "需求补货量": 2}
@@ -24,7 +24,7 @@ class UnifiedModeTest(unittest.TestCase):
             "tblDemand": [dict(self.request, 合作方式=[mode], record_id=record)
                           for mode, record in [("采购", "recBuy"), ("寄售", "recConsign")]],
             intent.PRICE_TABLE: [
-                {"品牌": [{"id": "recBrand"}], "SKU-品名": "示例 · 笔", "合作模式": [mode],
+                {"供货方": "示例合作方", "品牌": [{"id": "recBrand"}], "SKU-品名": "示例 · 笔", "合作模式": [mode],
                  "record_id": record, "单据日期": date, "进货价": price}
                 for mode, record, date, price in [("采购", "recBuyPrice", "2026-11-02", 5),
                                                    ("寄售", "recConsignPrice", "2026-11-01", 6)]],
